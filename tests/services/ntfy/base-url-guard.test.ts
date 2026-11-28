@@ -1,11 +1,13 @@
 /**
- * @fileoverview Tests for the `base_url` guard — the always-on absolute
- * `http(s)` check and its refusal of credentials in the URL (naming the host at
- * most, quoting no raw value), the override normalization every tool runs above
+ * @fileoverview Tests for the `base_url` guard — the base URL rule every entry
+ * point applies (`checkBaseUrl`: parses, `http:`/`https:` in any case, no
+ * userinfo, no `?` or `#` anywhere in the text), its per-call rendering by the
+ * always-on `assertAbsoluteHttpUrl` (naming the host at most, quoting no raw
+ * value, not even the scheme), the override normalization every tool runs above
  * its consent gate, the advertised pattern (including its empty-string branch
- * for form clients), reserved-range classification across IPv4 / IPv6 /
- * IPv4-mapped forms, and the opt-in host resolution check including its
- * DNS-failure translation.
+ * for form clients), the scanners' linear time on caller-sized input,
+ * reserved-range classification across IPv4 / IPv6 / IPv4-mapped forms, and the
+ * opt-in host resolution check including its DNS-failure translation.
  * @module tests/services/ntfy/base-url-guard
  */
 
@@ -16,6 +18,7 @@ import {
   assertAbsoluteHttpUrl,
   assertPublicHost,
   BASE_URL_PATTERN,
+  checkBaseUrl,
   isReservedAddress,
   normalizeBaseOverride,
   withoutTrailingSlashes,
@@ -88,18 +91,57 @@ describe('assertAbsoluteHttpUrl', () => {
     },
   );
 
-  it('names only the scheme of a refused non-HTTP URL', () => {
-    const err = thrownBy(() =>
-      assertAbsoluteHttpUrl(`ftp://${USER}:${PASSWORD}@ntfy.example.com/alerts`),
-    );
+  /**
+   * #65: not even the scheme is quoted — a scheme-less `user:password@host`
+   * parses with the username as its scheme.
+   */
+  it.each([
+    ['a non-HTTP scheme', `ftp://${USER}:${PASSWORD}@ntfy.example.com/alerts`],
+    ['a scheme-less userinfo, whose username parses as the scheme', `${USER}:${PASSWORD}@alerts`],
+  ])('quotes no part of a URL with %s, not even its scheme', (_label, raw) => {
+    const err = thrownBy(() => assertAbsoluteHttpUrl(raw));
     expect(err).toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
-      data: { baseUrlRejected: true },
+      message: 'base_url uses an unsupported scheme; only http: and https: are accepted.',
+      data: { baseUrlRejected: true, recovery: { hint: expect.stringContaining('`https://`') } },
     });
-    expect(err.message).toBe('base_url uses an unsupported scheme (ftp:).');
-    for (const part of [USER, PASSWORD, 'alerts']) {
+    for (const part of [USER, PASSWORD, 'alerts', 'ftp']) {
       expect(surfaced(err)).not.toContain(part);
     }
+  });
+
+  /**
+   * #67: the request path is appended to the base as text, so a query or
+   * fragment would capture it. A refusal names the host at most: the query can
+   * hold ntfy's `auth` parameter.
+   */
+  it.each([
+    ['a query', 'http://127.0.0.1:18080?auth=QSECRET'],
+    ['a query after a path prefix', 'https://ntfy.example.com/ntfy?auth=QSECRET'],
+    ['a bare `?`', 'http://127.0.0.1:18080?'],
+    ['a fragment', 'HTTP://127.0.0.1:18080#QSECRET'],
+    ['a bare `#`', 'https://ntfy.example.com#'],
+  ])('refuses a base with %s, naming the host and nothing after it', (_label, raw) => {
+    const err = thrownBy(() => assertAbsoluteHttpUrl(raw));
+    const host = new URL(raw).host;
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: `base_url carries a query string or fragment (? or #) for host "${host}"; a base URL may not carry either.`,
+      data: {
+        baseUrlRejected: true,
+        recovery: { hint: expect.stringContaining('`NTFY_SERVERS`') },
+      },
+    });
+    for (const part of ['QSECRET', 'auth=', 'ntfy?']) {
+      expect(surfaced(err)).not.toContain(part);
+    }
+  });
+
+  it.each([
+    ['a `%3F` in the path', 'https://ntfy.example.com/a%3Fb'],
+    ['an `@` in the path', 'https://ntfy.example.com/@team'],
+  ])('accepts %s, which is neither a query nor userinfo', (_label, raw) => {
+    expect(assertAbsoluteHttpUrl(raw).href).toBe(raw);
   });
 
   it.each([
@@ -174,11 +216,14 @@ describe('normalizeBaseOverride', () => {
     expect(normalizeBaseOverride('https://ntfy.example.com//')).toBe('https://ntfy.example.com');
   });
 
-  it('refuses userinfo, scheme, and parse failures there, through the same guard', () => {
+  it('refuses userinfo, scheme, query, fragment, and parse failures there, through the same guard', () => {
     for (const raw of [
       `https://${USER}:${PASSWORD}@ntfy.example.com/`,
       'ftp://ntfy.example.com',
       'http://[::1',
+      // A query or fragment before a trailing slash, which the trim leaves in place.
+      'http://127.0.0.1:18080/?x=1/',
+      'http://127.0.0.1:18080#/',
       /**
        * A second `@` after an empty userinfo: the parser reads the first as
        * the username (`%40`) or the password, so the value carries a
@@ -210,6 +255,81 @@ describe('normalizeBaseOverride', () => {
     expect(normalizeBaseOverride('https://ntfy.example.com/@team')).toBe(
       'https://ntfy.example.com/@team',
     );
+  });
+
+  /** The base a tool sends, renders into its `url`, and keys auth on: case, port, and host form as written. */
+  it.each([
+    ['http://127.0.0.1:18080/ntfy/', 'http://127.0.0.1:18080/ntfy'],
+    ['https://ntfy.sh:443', 'https://ntfy.sh:443'],
+    ['http://[::1]:18080/', 'http://[::1]:18080'],
+    ['HTTP://127.0.0.1:18080', 'HTTP://127.0.0.1:18080'],
+    ['HtTpS://ntfy.example.com', 'HtTpS://ntfy.example.com'],
+    ['http://bücher.example', 'http://bücher.example'],
+    ['https://ntfy.example.com/a%3Fb', 'https://ntfy.example.com/a%3Fb'],
+  ])('keeps %j as %j', (raw, base) => {
+    expect(normalizeBaseOverride(raw)).toBe(base);
+  });
+});
+
+/**
+ * The base URL rule every entry point applies (#65, #67): a per-call
+ * `base_url` through `assertAbsoluteHttpUrl`, and `NTFY_BASE_URL` and each
+ * `NTFY_SERVERS` `baseUrl` through the config schema.
+ */
+describe('checkBaseUrl', () => {
+  it.each([
+    'https://ntfy.sh',
+    'http://127.0.0.1:18080/',
+    'http://127.0.0.1:18080/ntfy',
+    'http://localhost:18080',
+    'https://ntfy.sh:443',
+    'http://[::1]:18080',
+    'HTTP://127.0.0.1:18080',
+    'HtTpS://ntfy.example.com',
+    'http://bücher.example',
+    'https://@ntfy.example.com',
+    'https://ntfy.example.com/a%3Fb',
+    'https://ntfy.example.com/@team',
+  ])('accepts %j, returning it parsed', (raw) => {
+    const result = checkBaseUrl(raw);
+    expect(result).toMatchObject({ ok: true });
+    expect(result.ok && result.url.href).toBe(new URL(raw).href);
+  });
+
+  it.each([
+    ['127.0.0.1:18080', 'not_absolute'],
+    ['ntfy.example.com', 'not_absolute'],
+    ['//ntfy.example.com', 'not_absolute'],
+    ['/alerts', 'not_absolute'],
+    ['http://[::1', 'not_absolute'],
+    ['localhost:18080', 'unsupported_scheme'],
+    ['ntfy.example.com:8080', 'unsupported_scheme'],
+    ['admin:REDACTED@ntfy.example.com', 'unsupported_scheme'],
+    ['ftp://ntfy.example.com', 'unsupported_scheme'],
+    ['ws://ntfy.example.com', 'unsupported_scheme'],
+    ['file:///tmp/x', 'unsupported_scheme'],
+    ['mailto:a@b.c', 'unsupported_scheme'],
+    ['javascript:alert(1)', 'unsupported_scheme'],
+  ] as const)('refuses %j as %s, with nothing of the value in the result', (raw, fault) => {
+    expect(checkBaseUrl(raw)).toStrictEqual({ ok: false, fault });
+  });
+
+  it.each([
+    ['https://admin:REDACTED@ntfy.example.com', 'credentials_in_url', 'ntfy.example.com'],
+    ['https://admin@ntfy.example.com:8080/ntfy', 'credentials_in_url', 'ntfy.example.com:8080'],
+    ['http://127.0.0.1:18080?x=1', 'query_or_fragment', '127.0.0.1:18080'],
+    ['http://127.0.0.1:18080/?x=1', 'query_or_fragment', '127.0.0.1:18080'],
+    // A bare `?` or `#` parses to an empty `search` / `hash`, yet still captures the appended path.
+    ['http://127.0.0.1:18080?', 'query_or_fragment', '127.0.0.1:18080'],
+    ['http://127.0.0.1:18080#frag', 'query_or_fragment', '127.0.0.1:18080'],
+    ['http://127.0.0.1:18080#', 'query_or_fragment', '127.0.0.1:18080'],
+    ['http://127.0.0.1:18080/ntfy?x=1', 'query_or_fragment', '127.0.0.1:18080'],
+    ['HTTP://127.0.0.1:18080?x=1', 'query_or_fragment', '127.0.0.1:18080'],
+    ['HtTpS://ntfy.example.com#frag', 'query_or_fragment', 'ntfy.example.com'],
+    // The query ends the authority, so the `@` after it is no userinfo.
+    ['http://ntfy.example.com?x@evil.example', 'query_or_fragment', 'ntfy.example.com'],
+  ] as const)('refuses %j as %s, naming only its host', (raw, fault, host) => {
+    expect(checkBaseUrl(raw)).toStrictEqual({ ok: false, fault, host });
   });
 });
 
@@ -293,29 +413,59 @@ describe('base_url scanners on caller-sized input', () => {
   ] as const;
 
   /**
-   * Each shape doubles from 5k to 320k characters, checking the per-call budget
+   * Doubles a shape from 5k to 320k characters, checking the per-call budget
    * at each size before the next and re-timing the 5k baseline beside it; the
    * full span is timed as three such pairs and the assertion is on their least
    * growth, which stays under 256 only for a scan linear in its input: about
    * 64× for one that reads it all, about 1× for one that stops early.
    */
+  function expectLinear(scan: (value: string) => unknown, make: (n: number) => string): void {
+    const pair = (n: number) => {
+      const largeMs = cpuMsPerCall(scan, make(n));
+      expect(largeMs).toBeLessThan(CPU_LIMIT_MS);
+      return largeMs / cpuMsPerCall(scan, make(SMALL));
+    };
+    for (let n = SMALL * 2; n < SMALL * 64; n *= 2) pair(n);
+    const growth = Math.min(pair(SMALL * 64), pair(SMALL * 64), pair(SMALL * 64));
+    expect(growth).toBeLessThan(256);
+  }
+
   describe.each([
     ['withoutTrailingSlashes', withoutTrailingSlashes],
     ['normalizeBaseOverride', normalizeBaseOverride],
+    ['checkBaseUrl', checkBaseUrl],
     ['BASE_URL_PATTERN', (value: string) => BASE_URL_PATTERN.test(value)],
   ] as const)('%s', (_name, scan) => {
     it.each(SHAPES)('scans %s in time linear in its length', { timeout: 0 }, (_shape, make) => {
       expect(() => scan(make(SMALL))).not.toThrow();
-      const pair = (n: number) => {
-        const largeMs = cpuMsPerCall(scan, make(n));
-        expect(largeMs).toBeLessThan(CPU_LIMIT_MS);
-        return largeMs / cpuMsPerCall(scan, make(SMALL));
-      };
-      for (let n = SMALL * 2; n < SMALL * 64; n *= 2) pair(n);
-      const growth = Math.min(pair(SMALL * 64), pair(SMALL * 64), pair(SMALL * 64));
-      expect(growth).toBeLessThan(256);
+      expectLinear(scan, make);
     });
   });
+
+  /**
+   * Bases the query-or-fragment rule refuses, so `checkBaseUrl` reads to the
+   * `?` or `#`: one at the end of a long run, a long run of them, and the two
+   * line-break shapes.
+   */
+  it.each([
+    ['a `?` after a long path', (n: number) => `https://h/${'x'.repeat(n)}?`],
+    ['a `#` after a long path', (n: number) => `https://h/${'x'.repeat(n)}#`],
+    ['a long run of `?`', (n: number) => `https://h/${'?'.repeat(n)}`],
+    ['a long run of `#`', (n: number) => `https://h/${'#'.repeat(n)}`],
+    [
+      'one long line ending in a break, then a `?`',
+      (n: number) => `https://h/${'§1 x'.repeat(n / 4)}\n?y`,
+    ],
+    ['line breaks throughout, then a `#`', (n: number) => `https://h/${'  \r\n'.repeat(n / 4)}#`],
+    ['a long digit run, then a `?`', (n: number) => `https://h/${'9'.repeat(n)}?`],
+  ] as const)(
+    'checkBaseUrl refuses %s in time linear in its length',
+    { timeout: 0 },
+    (_shape, make) => {
+      expect(checkBaseUrl(make(SMALL))).toMatchObject({ ok: false, fault: 'query_or_fragment' });
+      expectLinear(checkBaseUrl, make);
+    },
+  );
 });
 
 describe('isReservedAddress', () => {

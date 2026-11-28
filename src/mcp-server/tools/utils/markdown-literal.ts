@@ -86,12 +86,13 @@ function escapedSpan(value: string): string {
 }
 
 /**
- * A destination — where a side effect goes: an email address, a phone number,
- * a broadcast intent, an HTTP URL — as a consent prompt shows it: whole,
- * however long, so the host a request reaches is always in view. Rendered as
- * `promptLiteral()` renders a value, without the cut or the length note: one
- * inline code span on the line it sits in, every invisible character shown as
- * an escape. Linear in the value's length.
+ * A destination — where a request or side effect goes: the ntfy server (its
+ * resolved base URL), an email address, a phone number, a broadcast intent, an
+ * HTTP URL — as a consent prompt shows it: whole, however long, so the host a
+ * request reaches is always in view. Rendered as `promptLiteral()` renders a
+ * value, without the cut or the length note: one inline code span on the line
+ * it sits in, every invisible character shown as an escape. Linear in the
+ * value's length.
  *
  * Prompt text only: an approval binds the outbound request, never this text,
  * and output keeps `literal()`, which leaves the value byte-identical.

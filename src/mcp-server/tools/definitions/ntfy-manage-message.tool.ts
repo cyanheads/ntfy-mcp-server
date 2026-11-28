@@ -5,12 +5,14 @@
  * update the notification accordingly. Both operations pass through a
  * user-confirmation gate: the first call returns an input request, and the
  * clear/delete only fires on the retried call whose approval redeems the
- * consent record that request stored for this exact topic, message, and
- * operation. A clear or delete reports the rate limits ntfy's reply carried as
- * the `quota` enrichment. The prompt and `format()` render every topic, sequence ID, and
- * event ID through `literal()`, so each reads as literal text; failure messages
- * quote a `sequence_id` in double quotes as plain text, since the framework
- * escapes Markdown in them, and never name the topic.
+ * consent record that request stored for this exact server, topic, message,
+ * and operation. A clear or delete reports the rate limits ntfy's reply carried
+ * as the `quota` enrichment. The prompt names the ntfy server as the resolved
+ * base URL, whole, through `promptTarget()`; it and `format()` render every
+ * topic, sequence ID, and event ID through `literal()`, so each reads as
+ * literal text. Failure messages quote a `sequence_id` in double quotes as
+ * plain text, since the framework escapes Markdown in them, and never name the
+ * topic.
  * @module mcp-server/tools/definitions/ntfy-manage-message.tool
  */
 
@@ -19,7 +21,7 @@ import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors
 
 import { getServerConfig } from '@/config/server-config.js';
 import { confirmAction } from '@/mcp-server/tools/utils/confirm-action.js';
-import { literal } from '@/mcp-server/tools/utils/markdown-literal.js';
+import { literal, promptTarget } from '@/mcp-server/tools/utils/markdown-literal.js';
 import { quotaEnrichment, renderQuota } from '@/mcp-server/tools/utils/quota-enrichment.js';
 import {
   BASE_URL_HINT,
@@ -85,7 +87,7 @@ const OutputSchema = z.object({
 
 export const ntfyManageMessage = tool('ntfy_manage_message', {
   description:
-    'Clear (mark read & dismiss) or delete a previously-sent ntfy notification by `sequence_id`. Append-only: the original message stays in cache and a `message_clear`/`message_delete` event is emitted to subscribers. Re-issuing the same operation is safe — message state does not change, but a fresh event fires each time. ntfy.sh accepts unknown sequence IDs without error; stricter ntfy variants surface a `not_found` failure. The first call always asks the user to confirm the topic, `sequence_id`, and operation and comes back requesting that input rather than a result; reissue the same call with the answer attached to carry it out. Declining fails the call with `consent_declined`.',
+    'Clear (mark read & dismiss) or delete a previously-sent ntfy notification by `sequence_id`. Append-only: the original message stays in cache and a `message_clear`/`message_delete` event is emitted to subscribers. Re-issuing the same operation is safe — message state does not change, but a fresh event fires each time. ntfy.sh accepts unknown sequence IDs without error; stricter ntfy variants surface a `not_found` failure. The first call always asks the user to confirm the ntfy server, topic, `sequence_id`, and operation and comes back requesting that input rather than a result; reissue the same call with the answer attached to carry it out. Declining fails the call with `consent_declined`.',
   // Not idempotent: message state settles after one call, but every call
   // appends a fresh event that is delivered, cached, and counted against quota.
   annotations: {
@@ -104,7 +106,7 @@ export const ntfyManageMessage = tool('ntfy_manage_message', {
       when: 'The user was asked to confirm the clear/delete and declined, cancelled, or answered with a payload that did not parse.',
       severity: 'notice',
       recovery:
-        'Check with the user which message they meant, then reissue the call with the corrected `topic` and `sequence_id` — do not retry the same arguments unchanged.',
+        'Check with the user which server and message they meant, then reissue the call with the corrected `base_url`, `topic`, or `sequence_id` — do not retry the same arguments unchanged.',
     },
     {
       reason: 'forbidden_topic',
@@ -174,7 +176,7 @@ export const ntfyManageMessage = tool('ntfy_manage_message', {
       operation: `ntfy_manage_message:${input.operation}`,
       target: `${base}/${topic}/${input.sequence_id}`,
       request: { base, topic, sequence_id: input.sequence_id, operation: input.operation },
-      message: `${input.operation === 'clear' ? 'Clear' : 'Delete'} ntfy notification ${literal(input.sequence_id)} on topic ${literal(topic)}? Subscribers receive a message_${input.operation} event.`,
+      message: `${input.operation === 'clear' ? 'Clear' : 'Delete'} ntfy notification ${literal(input.sequence_id)} on topic ${literal(topic)} at ${promptTarget(base)}? Subscribers receive a message_${input.operation} event.`,
     });
     if (consent === 'declined') {
       throw ctx.fail(

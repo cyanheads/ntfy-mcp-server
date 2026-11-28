@@ -451,7 +451,7 @@ export const ntfyPublishMessage = tool('ntfy_publish_message', {
       when: 'The publish carried an out-of-band side effect (`email`, `call`, or a `broadcast`/`http` action button), the user was asked to confirm it, and declined, cancelled, or answered with a payload that did not parse.',
       severity: 'notice',
       recovery:
-        'Confirm with the user which recipient or action they intended, or drop `email` / `call` / the action button and publish as a plain notification.',
+        'Confirm with the user which server, schedule, recipient, or action they intended, then reissue the call with the corrected `base_url`, `delay` / `timezone`, `email` / `call`, or action button. Drop `email` / `call` / the action button and publish as a plain notification only if the user declined that side effect alone.',
     },
     {
       reason: 'forbidden_topic',
@@ -513,19 +513,19 @@ export const ntfyPublishMessage = tool('ntfy_publish_message', {
     {
       reason: 'upstream_unreachable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'A DNS, connection, or network failure or a 5xx answer that outlasted the retries, no complete answer within the call deadline, or a 5xx whose `Retry-After` is longer than the call can wait.',
+      when: "DNS could not resolve the server's host, the connection was refused, or the TLS handshake rejected the server's certificate (self-signed, expired, from an untrusted CA, or issued for another host), until the retries or the call deadline ran out; or the server answered with a 5xx that outlasted the retries, or with a 5xx whose `Retry-After` is longer than the call can wait.",
       retryable: true,
       recovery:
-        'When the error carries `retryAfter`, the ntfy server is answering and asked for that wait: resend the publish once it has passed. Otherwise verify the configured `NTFY_BASE_URL` (or per-call `base_url`) resolves and is reachable; check network connectivity, then retry.',
+        'When the error carries `retryAfter`, the ntfy server is answering and asked for that wait: resend the publish once it has passed. Otherwise verify the configured `NTFY_BASE_URL` (or per-call `base_url`) resolves and is reachable, and that an `https://` URL presents a valid, unexpired certificate issued for that host by a CA this server trusts; check network connectivity, then retry.',
       thrownBy: 'service',
     },
     {
       reason: 'upstream_malformed',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The server answered the publish with a 2xx success but a reply that is not an ntfy message (an empty body, an HTML page, JSON without ntfy's message fields) or that could not be read in full (the connection reset, or a timeout or the call deadline cut it off). Not retried, since the notification may already be out.",
+      when: "The publish may have reached the server, but no usable answer came back: the connection reset or closed, or the request timeout or the call deadline passed, before any reply arrived; or the server answered with a 2xx success but a reply that is not an ntfy message (an empty body, an HTML page, JSON without ntfy's message fields) or that could not be read in full. Not retried, since the notification may already be out.",
       retryable: false,
       recovery:
-        'The notification may already have been delivered — call `ntfy_fetch_messages` on the topic before resending, so a resend does not deliver it twice. Fetch with the same `base_url` this publish used, and with `scheduled: true` if it set `delay`; without them the fetch cannot see this message. If `base_url` (or the configured `NTFY_BASE_URL`) does not point at an ntfy server, correct it first.',
+        'The notification may already have been delivered — call `ntfy_fetch_messages` on the topic before resending, so a resend does not deliver it twice. Fetch with the same `base_url` this publish used, and with `scheduled: true` if it set `delay`; without them the fetch cannot see this message. A publish sent with `cache: false` is never stored, so no fetch can show it: resend it only if a second notification is acceptable. If `base_url` (or the configured `NTFY_BASE_URL`) does not point at an ntfy server, correct it first.',
       thrownBy: 'service',
     },
     {
@@ -578,11 +578,21 @@ export const ntfyPublishMessage = tool('ntfy_publish_message', {
 
     const sideEffects = outOfBandSideEffects(input);
     if (sideEffects.length > 0) {
+      /**
+       * The first line names the server as the base the record's target is
+       * built from, whole, and the schedule as sent: a blank `delay` goes out
+       * as none, and ntfy ignores `timezone` without one. `delay` is quoted
+       * rather than read as a time, since it may be a duration or an instant.
+       */
+      const { delay, timezone } = requestBody;
+      const zone = timezone === undefined ? '' : ` and timezone ${promptLiteral(timezone)}`;
+      const schedule =
+        delay === undefined ? '' : `, scheduled with delay ${promptLiteral(delay)}${zone},`;
       const consent = await confirmAction(ctx, {
         operation: 'ntfy_publish_message',
         target: `${baseUrl}/${topic}`,
         request: { url: `${baseUrl}/`, body: requestBody },
-        message: `Publish to ntfy topic ${promptLiteral(topic)} with:\n${sideEffects.map((effect) => `- ${effect}`).join('\n')}`,
+        message: `Publish to ntfy topic ${promptLiteral(topic)} at ${promptTarget(baseUrl)}${schedule} with:\n${sideEffects.map((effect) => `- ${effect}`).join('\n')}`,
       });
       if (consent === 'declined') {
         throw ctx.fail(

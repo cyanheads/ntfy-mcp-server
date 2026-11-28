@@ -69,12 +69,16 @@ export function upstreamErrorDetail(body: string): string | undefined {
 
 /**
  * True for the failure `NtfyService` raises when a `200` body is not what ntfy
- * sends: a poll body that is not its JSON message stream, or a publish or
+ * sends — a poll body that is not its JSON message stream, or a publish or
  * clear/delete reply that is not its message envelope or that failed partway
  * through being read (a reset connection, the per-attempt timeout, or the call
- * deadline cutting it off). It is a `ServiceUnavailable` that can carry the
- * `(failed after N attempts)` suffix, so `isUpstreamUnreachable` would claim it
- * too — handlers check this first.
+ * deadline cutting it off) — and when a publish got no answer at all, for any
+ * reason but a refused connection, a host that did not resolve, or a rejected
+ * TLS certificate (a reset, a closed socket, the per-attempt timeout, the call
+ * deadline): ntfy dispatches a publish before it answers, so it may already be
+ * out. It is a `ServiceUnavailable` that can carry the `(failed after N
+ * attempts)` suffix, so `isUpstreamUnreachable` would claim it too — handlers
+ * check this first.
  */
 export function isUpstreamMalformed(err: unknown): boolean {
   return (err as { data?: { reason?: unknown } })?.data?.reason === 'upstream_malformed';
@@ -302,8 +306,11 @@ export function isNotFoundCode(code: unknown): boolean {
  * The retry suffix `(failed after N attempts)` marks an error the framework's
  * retry boundary already gave up on, which is the signal that ntfy itself is
  * not answering rather than answering with a complaint. A raw network throw
- * (DNS failure, refused connection) arrives with no JSON-RPC code at all; an
- * upstream 5xx arrives classified — `Timeout` for a 504 (and for a 408 or 425,
+ * arrives with no JSON-RPC code at all — from a publish only a refused
+ * connection, a host that did not resolve, or a rejected TLS certificate, since
+ * any other network failure can follow a delivered publish and is
+ * `isUpstreamMalformed`'s; from a clear, a delete, or a poll any network
+ * failure, a reset or timeout included. An upstream 5xx arrives classified — `Timeout` for a 504 (and for a 408 or 425,
  * which the framework also treats as transient), `ServiceUnavailable` for
  * every other 5xx — since the framework maps no status onto
  * `InternalError`, that code meaning *this* server failed. `InternalError`
@@ -317,8 +324,10 @@ export function isNotFoundCode(code: unknown): boolean {
  *
  * Running out of the call deadline counts as giving up. `withRetry` reports it
  * as a `Timeout` carrying `data.reason: 'retry_deadline_exceeded'` and no
- * suffix; the service passes that shape through only when the last attempt got
- * no answer from ntfy, so it always belongs here.
+ * suffix; the service passes that shape through only when there is no answer
+ * to report and nothing ntfy may have acted on — a clear, delete, or poll that
+ * got no answer, or a publish whose attempts never reached ntfy — so it always
+ * belongs here.
  *
  * So does a transient answer (a 5xx, or a 408/425) whose `Retry-After` the
  * call cannot wait out — over

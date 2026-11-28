@@ -4,9 +4,11 @@
  * validation and advertised shape, byte-length message validation,
  * format-rendering (including the scheduled delivery-time label), scheduled-flag
  * synthesis, `timezone` sent as given (blank unsent), the `icon` echo as a code
- * span or absent, base_url override and its scheme validation, the consent gate
+ * span or absent, base_url override and its scheme, credentials, and query or
+ * fragment validation, the consent gate
  * across both round trips (which inputs prompt and which publish straight
- * through, the first round's `input_required` result and the consent record
+ * through, the first round's `input_required` result, its prompt naming the
+ * ntfy server and, with `delay`, the delay and timezone, and the consent record
  * it stores, every reply on the round that redeems that record, and every
  * round that must ask again instead of publishing — replay, pre-answer,
  * fabricated or malformed id, a record minted for other content — another
@@ -20,7 +22,9 @@
  * without ntfy's envelope or ntfy's 40401 / generic rethrow) with the upstream
  * explanation preserved on the error message, a declined publish's message
  * naming no topic, and a 200 reply that is not an ntfy message failing as
- * `upstream_malformed` without a resend.
+ * `upstream_malformed` without a resend, and a publish that got no answer,
+ * resent only after a refused connection, an unresolved host, or a rejected TLS
+ * certificate.
  * @module tests/tools/ntfy-publish-message.tool
  */
 
@@ -43,7 +47,7 @@ import {
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 
-import { resetServerConfig } from '@/config/server-config.js';
+import { getServerConfig, resetServerConfig } from '@/config/server-config.js';
 import { ntfyManageMessage } from '@/mcp-server/tools/definitions/ntfy-manage-message.tool.js';
 import { ntfyPublishMessage } from '@/mcp-server/tools/definitions/ntfy-publish-message.tool.js';
 import { initNtfyService, resetNtfyService } from '@/services/ntfy/ntfy-service.js';
@@ -1688,6 +1692,56 @@ describe('ntfyPublishMessage handler', () => {
       expect(result.structuredContent).toMatchObject({ url: 'https://other.example.com/alerts' });
       expect(JSON.stringify(result)).not.toContain('@');
     });
+
+    /** #67: refused at the same place, naming the host and nothing of the query, which can hold ntfy's `auth` parameter. */
+    it.each(['http://127.0.0.1:18080?auth=QSECRET', 'http://127.0.0.1:18080#'])(
+      'fails a plain publish to the query or fragment base %j locally, before any request',
+      async (base_url) => {
+        freshService();
+        const upstream = anyNtfy();
+        const result = await runToolContract(ntfyPublishMessage, {
+          topic: 'alerts',
+          message: 'hi',
+          base_url,
+        });
+        expect(upstream).not.toHaveBeenCalled();
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message: expect.stringContaining('query string or fragment'),
+            data: {
+              baseUrlRejected: true,
+              recovery: { hint: expect.stringContaining('NTFY_SERVERS') },
+            },
+          },
+        });
+        expect(JSON.stringify(result.content)).toContain('query string or fragment');
+        expect(JSON.stringify(result)).not.toContain('QSECRET');
+      },
+    );
+
+    it('fails a publish that needs confirmation to a query base without asking first (#67)', async () => {
+      freshService();
+      const upstream = anyNtfy();
+      const ctx = createMockContext({ errors: ntfyPublishMessage.errors });
+      const input = ntfyPublishMessage.input.parse({
+        topic: 'alerts',
+        message: 'hi',
+        email: 'ops@example.com',
+        base_url: 'http://127.0.0.1:18080?x=1',
+      });
+      // Asking first would surface as an input request, not as this refusal.
+      const err = await Promise.resolve(ntfyPublishMessage.handler(input, ctx)).catch(
+        (e: unknown) => e,
+      );
+      expect(err).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { baseUrlRejected: true },
+      });
+      expect((await ctx.state.list('consent/')).items).toEqual([]);
+      expect(upstream).not.toHaveBeenCalled();
+    });
   });
 
   it('maps a retry-exhausted network error to `upstream_unreachable`', async () => {
@@ -1885,6 +1939,93 @@ describe('ntfyPublishMessage handler', () => {
       );
       expect(textOut).toContain('The ntfy request was cancelled by the caller.');
       expect(textOut).not.toContain('upstream_malformed');
+    });
+  });
+
+  /**
+   * A publish that got no answer (#68). Only the network is stubbed, so the
+   * service's retry boundary runs at `NTFY_MAX_RETRIES` 3: a reset can follow a
+   * delivered publish and is sent once; a refused connection never left and
+   * keeps its retries. The full table of transport shapes is the service's.
+   */
+  describe('a publish that got no answer (#68)', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Every `fetch` to `ntfy.test` rejects with `rejection()` before any answer. */
+    function stubTransport(rejection: () => Error) {
+      initNtfyService({
+        servers: [{ baseUrl: 'https://ntfy.test' }],
+        requestTimeoutMs: 1000,
+        maxRetries: 3,
+      } as never);
+      return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (new URL(url).hostname !== 'ntfy.test') throw new Error(`Unmocked fetch: ${url}`);
+        throw rejection();
+      });
+    }
+
+    /** Node's `fetch` rejection: `fetch failed`, the reason and its code on `cause`. */
+    const nodeRejection = (code: string, message: string) => () =>
+      new TypeError('fetch failed', { cause: Object.assign(new Error(message), { code }) });
+
+    const HINT = ntfyPublishMessage.errors?.find((e) => e.reason === 'upstream_malformed')
+      ?.recovery as string;
+
+    type ErrorEnvelope = {
+      error: { code: number; message: string; data: Record<string, unknown> };
+    };
+
+    it('fails a reset before any reply with `upstream_malformed` on both surfaces, publishing once', async () => {
+      const upstream = stubTransport(nodeRejection('ECONNRESET', 'read ECONNRESET'));
+      const result = await runToolContract(ntfyPublishMessage, { topic: 'alerts', message: 'x' });
+      expect(upstream).toHaveBeenCalledTimes(1);
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as ErrorEnvelope;
+      const message =
+        'The publish got no answer and may already have been delivered: fetch failed (read ECONNRESET).';
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.message).toBe(message);
+      expect(error.data).toMatchObject({
+        reason: 'upstream_malformed',
+        retryable: false,
+        recovery: { hint: HINT },
+      });
+      const textOut = readCommonMark(
+        result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n'),
+      );
+      expect(textOut).toContain(message);
+      expect(textOut).toContain(`Recovery: ${HINT}`);
+      expect(textOut).toContain('reason upstream_malformed · not retryable');
+    });
+
+    it('fails a refused connection that outlasts the retries with `upstream_unreachable` on both surfaces', async () => {
+      vi.useFakeTimers();
+      const upstream = stubTransport(
+        nodeRejection('ECONNREFUSED', 'connect ECONNREFUSED 127.0.0.1:443'),
+      );
+      const pending = runToolContract(ntfyPublishMessage, { topic: 'alerts', message: 'x' });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await pending;
+      expect(upstream).toHaveBeenCalledTimes(4);
+      const { error } = result.structuredContent as ErrorEnvelope;
+      const message = 'fetch failed (connect ECONNREFUSED 127.0.0.1:443) (failed after 4 attempts)';
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.message).toBe(message);
+      expect(error.data).toMatchObject({ reason: 'upstream_unreachable', retryable: true });
+      const textOut = readCommonMark(
+        result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n'),
+      );
+      expect(textOut).toContain(message);
+      expect(textOut).toContain('reason upstream_unreachable · retryable');
+    });
+
+    it('says a `cache: false` publish cannot be confirmed by a fetch', () => {
+      // ntfy stores no `X-Cache: no` publish, so a poll never returns it.
+      expect(HINT).toContain('`cache: false`');
+      expect(HINT).toContain('no fetch can show it');
     });
   });
 
@@ -2170,7 +2311,9 @@ describe('ntfyPublishMessage consent gate', () => {
 
     const { message } = confirmRequest(await firstRound(extra));
 
-    expect(message).toBe(`Publish to ntfy topic \`alerts\` with:\n${expected}`);
+    expect(message).toBe(
+      `Publish to ntfy topic \`alerts\` at \`https://ntfy.test\` with:\n${expected}`,
+    );
     expect(upstream).not.toHaveBeenCalled();
   });
 
@@ -2233,7 +2376,7 @@ describe('ntfyPublishMessage consent gate', () => {
 
     expect(message).toBe(
       [
-        'Publish to ntfy topic `alerts` with:',
+        'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
         '- an email forward to `[safe](https://evil)`',
         '- a voice call to `*+1555*`',
         '- an HTTP `<b>PATCH</b>` button `Go` targeting `` https://e.x/`a` ``',
@@ -2243,7 +2386,7 @@ describe('ntfyPublishMessage consent gate', () => {
     );
     expect(readCommonMark(message)).toBe(
       [
-        'Publish to ntfy topic ⟨code_inline:alerts⟩ with:',
+        'Publish to ntfy topic ⟨code_inline:alerts⟩ at ⟨code_inline:https://ntfy.test⟩ with:',
         '⟨bullet_list_open⟩',
         '⟨list_item_open⟩',
         'an email forward to ⟨code_inline:[safe](https://evil)⟩',
@@ -2269,7 +2412,7 @@ describe('ntfyPublishMessage consent gate', () => {
     fakeUpstream();
     const { message } = confirmRequest(await firstRound({ email: 'ops@example.com\n# forged' }));
     expect(message).toBe(
-      'Publish to ntfy topic `alerts` with:\n- an email forward to `ops@example.com\\n# forged`',
+      'Publish to ntfy topic `alerts` at `https://ntfy.test` with:\n- an email forward to `ops@example.com\\n# forged`',
     );
   });
 
@@ -2301,7 +2444,7 @@ describe('ntfyPublishMessage consent gate', () => {
       }),
     );
     expect(message.split('\n')).toEqual([
-      'Publish to ntfy topic `alerts` with:',
+      'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
       '- an email forward to `ops@example.com`',
       '- a voice call to `+15551234567`',
       '- an HTTP `DELETE` button `Acknowledge` targeting `https://example.com/ack`',
@@ -2328,7 +2471,7 @@ describe('ntfyPublishMessage consent gate', () => {
         }),
       );
       expect(message.split('\n')).toEqual([
-        'Publish to ntfy topic `alerts` with:',
+        'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
         `- an HTTP \`POST\` button \`Approve\` targeting \`${REPLY}\`, body \`approve\``,
         `- an HTTP \`POST\` button \`Reject\` targeting \`${REPLY}\`, body \`reject\``,
       ]);
@@ -2351,7 +2494,7 @@ describe('ntfyPublishMessage consent gate', () => {
         }),
       );
       expect(message).toBe(
-        `Publish to ntfy topic \`alerts\` with:\n- an HTTP \`PUT\` button \`Reject\` targeting \`${REPLY}\`, body \`reject\`, headers \`Authorization\`, \`X-Title\``,
+        `Publish to ntfy topic \`alerts\` at \`https://ntfy.test\` with:\n- an HTTP \`PUT\` button \`Reject\` targeting \`${REPLY}\`, body \`reject\`, headers \`Authorization\`, \`X-Title\``,
       );
       expect(message).not.toContain('tk_live_9f8e7d');
       expect(message).not.toContain('Rejected-by-user');
@@ -2381,7 +2524,7 @@ describe('ntfyPublishMessage consent gate', () => {
         }),
       );
       expect(message.split('\n')).toEqual([
-        'Publish to ntfy topic `alerts` with:',
+        'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
         '- an Android broadcast button `Run macro` with intent `io.custom.A`, extras `cmd` = `wipe`, `target` = `all`',
         '- an Android broadcast button `Ping` with the default intent, extras `note` = (empty)',
       ]);
@@ -2405,7 +2548,7 @@ describe('ntfyPublishMessage consent gate', () => {
 
       const eleven = await prompt(11);
       expect(eleven.split('\n')).toEqual([
-        'Publish to ntfy topic `alerts` with:',
+        'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
         `- an HTTP \`POST\` button \`H\` targeting \`${REPLY}\`, headers ${listed}, and 1 more`,
         `- an Android broadcast button \`B\` with the default intent, extras ${pairs}, and 1 more`,
       ]);
@@ -2414,7 +2557,7 @@ describe('ntfyPublishMessage consent gate', () => {
       // Exactly 10: every one listed, and no count after them.
       const ten = await prompt(10);
       expect(ten.split('\n')).toEqual([
-        'Publish to ntfy topic `alerts` with:',
+        'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
         `- an HTTP \`POST\` button \`H\` targeting \`${REPLY}\`, headers ${listed}`,
         `- an Android broadcast button \`B\` with the default intent, extras ${pairs}`,
       ]);
@@ -2457,7 +2600,7 @@ describe('ntfyPublishMessage consent gate', () => {
       expect(message.split('\n')).toHaveLength(4);
       expect(readCommonMark(message)).toBe(
         [
-          'Publish to ntfy topic ⟨code_inline:alerts⟩ with:',
+          'Publish to ntfy topic ⟨code_inline:alerts⟩ at ⟨code_inline:https://ntfy.test⟩ with:',
           '⟨bullet_list_open⟩',
           '⟨list_item_open⟩',
           'an email forward to ⟨code_inline:a\\n# Forged heading⟩',
@@ -2483,7 +2626,7 @@ describe('ntfyPublishMessage consent gate', () => {
         }),
       );
       expect(message.split('\n')).toEqual([
-        'Publish to ntfy topic `alerts` with:',
+        'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
         '- a voice call to `+1555\\u{202E}0100`',
         `- an HTTP \`POST\` button \`Ap\\nprove\\r\\u{2028}\\u{2029}\\u{202E}evil\\u{2066}\\u{2067}\\u{2068}\\u{2069}\\u{200B}\` targeting \`${REPLY}\\u{200B}\`, body \`a\\r\\nb\``,
       ]);
@@ -2529,7 +2672,10 @@ describe('ntfyPublishMessage consent gate', () => {
       fakeUpstream();
       const { message } = confirmRequest(await firstRound({ actions: [action] }));
       // The template's one line break, between the heading and the side effect.
-      expect(message.split('\n')).toEqual(['Publish to ntfy topic `alerts` with:', line]);
+      expect(message.split('\n')).toEqual([
+        'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
+        line,
+      ]);
       expect(message).not.toMatch(/[\r\p{Zl}\p{Zp}\p{Cf}]/u);
       const parsed = readCommonMark(message);
       expect(parsed.match(/⟨list_item_open⟩/g)).toHaveLength(1);
@@ -2587,11 +2733,11 @@ describe('ntfyPublishMessage consent gate', () => {
       );
       expect(message).toContain('127.0.0.1:38799');
       expect(message).toBe(
-        `Publish to ntfy topic \`alerts\` with:\n- an HTTP \`POST\` button \`Go\` targeting \`${url}\``,
+        `Publish to ntfy topic \`alerts\` at \`https://ntfy.test\` with:\n- an HTTP \`POST\` button \`Go\` targeting \`${url}\``,
       );
       expect(readCommonMark(message)).toBe(
         [
-          'Publish to ntfy topic ⟨code_inline:alerts⟩ with:',
+          'Publish to ntfy topic ⟨code_inline:alerts⟩ at ⟨code_inline:https://ntfy.test⟩ with:',
           '⟨bullet_list_open⟩',
           '⟨list_item_open⟩',
           `an HTTP ⟨code_inline:POST⟩ button ⟨code_inline:Go⟩ targeting ⟨code_inline:${url}⟩`,
@@ -2615,7 +2761,7 @@ describe('ntfyPublishMessage consent gate', () => {
         }),
       );
       expect(message.split('\n')).toEqual([
-        'Publish to ntfy topic `alerts` with:',
+        'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
         `- an HTTP \`POST\` button \`A\` targeting \`${approve}\``,
         `- an HTTP \`POST\` button \`D\` targeting \`${decline}\``,
       ]);
@@ -2640,7 +2786,7 @@ describe('ntfyPublishMessage consent gate', () => {
         }),
       );
       expect(message.split('\n')).toEqual([
-        'Publish to ntfy topic `alerts` with:',
+        'Publish to ntfy topic `alerts` at `https://ntfy.test` with:',
         `- an email forward to \`${email}\``,
         `- a voice call to \`${call}\``,
         `- an Android broadcast button \`${'L'.repeat(200)}\` (first 200 of 250 characters) with intent \`${intent}\``,
@@ -2664,6 +2810,11 @@ describe('ntfyPublishMessage consent gate', () => {
     ['a click URL', { click: 'https://example.com/dashboard' }],
     ['a view action', { actions: [{ action: 'view', label: 'Open', url: 'https://example.com' }] }],
     ['a copy action', { actions: [{ action: 'copy', label: 'Copy', value: 'token' }] }],
+    ['a delayed notification', { delay: '3d' }],
+    [
+      'a delayed notification with a timezone, on another server',
+      { delay: 'tomorrow, 10am', timezone: 'Asia/Tokyo', base_url: 'https://other.example.org' },
+    ],
   ])('publishes %s on the first call, without asking', async (_label, extra) => {
     const upstream = fakeUpstream();
     const ctx = createMockContext({ errors: ntfyPublishMessage.errors });
@@ -2811,6 +2962,205 @@ describe('ntfyPublishMessage consent gate', () => {
     });
   });
 
+  /**
+   * #69: the first line names the ntfy server the publish goes to and, when it
+   * sends `delay`, the schedule. That is prompt text only: the record binds the
+   * outbound request as it did before, so an approval minted under the earlier
+   * wording still redeems.
+   */
+  describe('the server and the delay, named on the first line (#69)', () => {
+    beforeEach(() => {
+      delete process.env.NTFY_SERVERS;
+    });
+    afterEach(() => {
+      delete process.env.NTFY_SERVERS;
+    });
+
+    /** For a server not built by `fakeUpstream()`: no request may go out on a round that asks. */
+    const noUpstream = () =>
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'));
+
+    const EMAIL_LINE = '- an email forward to `ops@example.com`';
+
+    const DELAYED = {
+      topic: 'alerts',
+      message: 'x',
+      email: 'ops@example.com',
+      delay: '3d',
+      timezone: 'America/New_York',
+      base_url: 'https://other.example.org',
+    } as const;
+
+    /**
+     * What the gate stored for `DELAYED` before the prompt named the server or
+     * the delay: the hash is the SHA-256 of
+     * `{"body":{"delay":"3d","email":"ops@example.com","message":"x","timezone":"America/New_York","topic":"alerts"},"url":"https://other.example.org/"}`,
+     * computed outside the gate.
+     */
+    const DELAYED_RECORD = {
+      operation: 'ntfy_publish_message',
+      clientId: '',
+      subject: '',
+      target: 'https://other.example.org/alerts',
+      contentHash: '0e5e100690071aebb63fc17ddcb3107c04a0cf0fea0d8e135972e8927196da76',
+    };
+
+    it('stores the same record for a delayed publish to another server', async () => {
+      fakeUpstream();
+      const { record } = await askFirst(ntfyPublishMessage.input.parse(DELAYED));
+      expect(record).toEqual(DELAYED_RECORD);
+    });
+
+    it('publishes on a record minted under the earlier wording', async () => {
+      const upstream = fakeUpstream();
+      const ctx = await roundTwoCtx('0b8f5a52-6a52-4c49-9b4b-6f5e6f0d2a11', DELAYED_RECORD);
+
+      await ntfyPublishMessage.handler(ntfyPublishMessage.input.parse(DELAYED), ctx);
+
+      expect(upstream).toHaveBeenCalledOnce();
+      expect(String(upstream.mock.calls[0]?.[0])).toBe('https://other.example.org/');
+      expect(sentBody(upstream)).toMatchObject({ delay: '3d', timezone: 'America/New_York' });
+    });
+
+    it('names https://ntfy.sh when NTFY_BASE_URL is unset and no `base_url` is sent', async () => {
+      delete process.env.NTFY_BASE_URL;
+      resetServerConfig();
+      initNtfyService(getServerConfig());
+      const upstream = noUpstream();
+
+      const { message } = confirmRequest(await firstRound(EMAIL));
+
+      expect(message).toBe(
+        `Publish to ntfy topic \`alerts\` at \`https://ntfy.sh\` with:\n${EMAIL_LINE}`,
+      );
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'a trailing slash removed, with the delay and timezone',
+        'https://ntfy.example.com/',
+        { timezone: 'America/New_York' },
+        'Publish to ntfy topic `alerts` at `https://ntfy.example.com`, scheduled with delay `3d` and timezone `America/New_York`, with:',
+      ],
+      [
+        'a trailing slash removed, with the delay',
+        'https://ntfy.example.com/',
+        {},
+        'Publish to ntfy topic `alerts` at `https://ntfy.example.com`, scheduled with delay `3d`, with:',
+      ],
+      [
+        'an empty userinfo and a run of trailing slashes removed',
+        'https://@ntfy.example.com//',
+        {},
+        'Publish to ntfy topic `alerts` at `https://ntfy.example.com`, scheduled with delay `3d`, with:',
+      ],
+    ])('names a per-call server as sent, %s', async (_label, base_url, extra, firstLine) => {
+      const upstream = fakeUpstream();
+
+      const { message } = confirmRequest(
+        await firstRound({ ...EMAIL, delay: '3d', base_url, ...extra }),
+      );
+
+      expect(message).toBe(`${firstLine}\n${EMAIL_LINE}`);
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a blank delay', { delay: '' }],
+      ['a whitespace-only delay', { delay: ' \t' }],
+      ['a timezone without a delay', { timezone: 'America/New_York' }],
+      ['a timezone beside a blank delay', { delay: '  ', timezone: 'America/New_York' }],
+    ])('names no schedule for %s, since none is sent', async (_label, extra) => {
+      fakeUpstream();
+      const { message } = confirmRequest(await firstRound({ ...EMAIL, ...extra }));
+      expect(message).toBe(
+        `Publish to ntfy topic \`alerts\` at \`https://ntfy.test\` with:\n${EMAIL_LINE}`,
+      );
+    });
+
+    it.each([
+      [
+        'an absolute natural-language delay, intact',
+        { delay: 'tomorrow, 10am' },
+        'Publish to ntfy topic `alerts` at `https://ntfy.test`, scheduled with delay `tomorrow, 10am`, with:',
+        'Publish to ntfy topic ⟨code_inline:alerts⟩ at ⟨code_inline:https://ntfy.test⟩, scheduled with delay ⟨code_inline:tomorrow, 10am⟩, with:',
+      ],
+      [
+        'a delay holding backticks',
+        { delay: '3d` and timezone `UTC' },
+        'Publish to ntfy topic `alerts` at `https://ntfy.test`, scheduled with delay ``3d` and timezone `UTC``, with:',
+        'Publish to ntfy topic ⟨code_inline:alerts⟩ at ⟨code_inline:https://ntfy.test⟩, scheduled with delay ⟨code_inline:3d` and timezone `UTC⟩, with:',
+      ],
+      [
+        'a delay holding a line break',
+        { delay: '3d\n- a voice call to +15551234567' },
+        'Publish to ntfy topic `alerts` at `https://ntfy.test`, scheduled with delay `3d\\n- a voice call to +15551234567`, with:',
+        'Publish to ntfy topic ⟨code_inline:alerts⟩ at ⟨code_inline:https://ntfy.test⟩, scheduled with delay ⟨code_inline:3d\\n- a voice call to +15551234567⟩, with:',
+      ],
+      [
+        'a `base_url` with a right-to-left override in its path',
+        { base_url: 'https://ntfy.example.com/\u{202E}moc.live' },
+        'Publish to ntfy topic `alerts` at `https://ntfy.example.com/\\u{202E}moc.live` with:',
+        'Publish to ntfy topic ⟨code_inline:alerts⟩ at ⟨code_inline:https://ntfy.example.com/\\u{202E}moc.live⟩ with:',
+      ],
+    ])('keeps %s in one code span on the first line', async (_label, extra, firstLine, parsed) => {
+      fakeUpstream();
+
+      const { message } = confirmRequest(await firstRound({ ...EMAIL, ...extra }));
+
+      expect(message.split('\n')).toEqual([firstLine, EMAIL_LINE]);
+      expect(message).not.toMatch(/[\r\p{Zl}\p{Zp}\p{Cf}]/u);
+      expect(readCommonMark(message)).toBe(
+        [
+          parsed,
+          '⟨bullet_list_open⟩',
+          '⟨list_item_open⟩',
+          'an email forward to ⟨code_inline:ops@example.com⟩',
+          '⟨list_item_close⟩',
+          '⟨bullet_list_close⟩',
+        ].join('\n\n'),
+      );
+    });
+
+    it('tells apart registered servers that differ only by port or path prefix', async () => {
+      delete process.env.NTFY_BASE_URL;
+      process.env.NTFY_SERVERS = JSON.stringify([
+        { baseUrl: 'http://10.0.0.5:8080' },
+        { baseUrl: 'http://10.0.0.5:8081' },
+        { baseUrl: 'https://proxy.example.com/ntfy-prod' },
+        { baseUrl: 'https://proxy.example.com/ntfy-test' },
+      ]);
+      resetServerConfig();
+      initNtfyService(getServerConfig());
+      const upstream = noUpstream();
+      const firstLine = async (extra: Record<string, unknown>) =>
+        confirmRequest(await firstRound({ call: '+12223334444', ...extra })).message.split('\n')[0];
+
+      const named: (string | undefined)[] = [];
+      for (const base_url of [
+        'http://10.0.0.5:8080',
+        'http://10.0.0.5:8081',
+        'https://proxy.example.com/ntfy-prod',
+        'https://proxy.example.com/ntfy-test',
+      ]) {
+        named.push(await firstLine({ base_url }));
+      }
+
+      expect(named).toEqual([
+        'Publish to ntfy topic `alerts` at `http://10.0.0.5:8080` with:',
+        'Publish to ntfy topic `alerts` at `http://10.0.0.5:8081` with:',
+        'Publish to ntfy topic `alerts` at `https://proxy.example.com/ntfy-prod` with:',
+        'Publish to ntfy topic `alerts` at `https://proxy.example.com/ntfy-test` with:',
+      ]);
+      // With no `base_url`, the first registered server is the default.
+      expect(await firstLine({})).toBe(
+        'Publish to ntfy topic `alerts` at `http://10.0.0.5:8080` with:',
+      );
+      expect(upstream).not.toHaveBeenCalled();
+    });
+  });
+
   it('asks again on a record minted by ntfy_manage_message', async () => {
     const upstream = fakeUpstream();
     const first = createMockContext({ errors: ntfyManageMessage.errors });
@@ -2873,6 +3223,16 @@ describe('ntfyPublishMessage consent gate', () => {
     );
     await expect(declined).rejects.toMatchObject({ data: { reason: 'consent_declined' } });
     await expect(declined).rejects.not.toMatchObject({ isInputRequiredSignal: true });
+  });
+
+  it('points a declined publish at the server and schedule the prompt named, and drops the side effect only when that alone was declined', () => {
+    // The framework puts the declared entry's recovery on the wire for this reason.
+    const recovery = ntfyPublishMessage.errors?.find(
+      (e) => e.reason === 'consent_declined',
+    )?.recovery;
+    expect(recovery).toContain('`base_url`');
+    expect(recovery).toContain('`delay`');
+    expect(recovery).toMatch(/plain notification only if/);
   });
 });
 

@@ -5,7 +5,10 @@
  * damaged body as `upstream_malformed` (or surfaces a mid-stream ntfy error
  * line), the publish and clear/delete reply validation that fails a `200` that
  * is not an ntfy message — or fails partway through being read — as
- * `upstream_malformed` without resending it, the
+ * `upstream_malformed` without resending it, a publish that got no answer
+ * failing once as `upstream_malformed` unless its transport code shows it never
+ * left (a clear, a delete, and a poll keep every retry), a `fetch` rejection
+ * rendered with the reason it nests and no request URL, the
  * `X-Messages-Truncated` replay-cap flag, ntfy's clock read from the poll's
  * `Date` header, upstream error propagation including the
  * JSON error body folded into the message and the request URL kept off
@@ -58,6 +61,7 @@ function makeConfig(servers: ServerConfig['servers'], blockPrivateHosts = false)
     maxRetries: 0,
     blockPrivateHosts,
     clampLimits: true,
+    enableEmojiTags: true,
   };
 }
 
@@ -272,11 +276,289 @@ describe('NtfyService base_url validation (always on)', () => {
       expect(calls).toHaveLength(0);
     },
   );
+
+  /** #67: the request path is appended to the base as text, so a query or fragment would capture it. */
+  it.each([
+    [
+      'publish',
+      (svc: NtfyService) =>
+        svc.publish(PUBLISH_BODY, { baseUrl: 'http://127.0.0.1:18082?auth=QSECRET' }),
+    ],
+    [
+      'manage',
+      (svc: NtfyService) =>
+        svc.manage('alerts', 'seq_1', 'delete', { baseUrl: 'http://127.0.0.1:18082#QSECRET' }),
+    ],
+    [
+      'fetch',
+      (svc: NtfyService) =>
+        svc.fetch({ topic: 'alerts' }, { baseUrl: 'http://127.0.0.1:18082/?QSECRET' }),
+    ],
+  ])(
+    'refuses a %s override carrying a query or fragment before any request goes out (#67)',
+    async (_operation, call) => {
+      const svc = new NtfyService(makeConfig([{ baseUrl: 'https://ntfy.test' }]));
+      const { calls } = captureFetch();
+      const err = (await call(svc).catch((e: unknown) => e)) as Error & {
+        data?: Record<string, unknown>;
+      };
+      expect(err).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('"127.0.0.1:18082"'),
+        data: { baseUrlRejected: true },
+      });
+      expect(JSON.stringify({ message: err.message, data: err.data })).not.toContain('QSECRET');
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  /** The refusal runs before the credentials lookup, so no spelling of a registered base with a query reaches its host. */
+  it('sends no request for a query or fragment spelling of a registered base, so never its credentials (#67)', async () => {
+    const svc = new NtfyService(
+      makeConfig([
+        { baseUrl: 'https://ntfy.test' },
+        { baseUrl: 'http://127.0.0.1:18082', authToken: 'tk_registered' },
+      ]),
+    );
+    const { calls } = captureFetch();
+    for (const baseUrl of [
+      'http://127.0.0.1:18082?x=1',
+      'http://127.0.0.1:18082/?x=1',
+      'http://127.0.0.1:18082?',
+      'http://127.0.0.1:18082#',
+    ]) {
+      await expect(svc.publish(PUBLISH_BODY, { baseUrl })).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { baseUrlRejected: true },
+      });
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('matches a registered base exactly, so another spelling of its host goes out without its credentials', async () => {
+    const svc = new NtfyService(
+      makeConfig([
+        { baseUrl: 'https://ntfy.test' },
+        { baseUrl: 'http://127.0.0.1:18082', authToken: 'tk_registered' },
+      ]),
+    );
+    const { calls } = captureFetch();
+    for (const baseUrl of [
+      'http://127.0.0.1:18082/',
+      'HTTP://127.0.0.1:18082',
+      'http://localhost:18082',
+    ]) {
+      await svc.publish(PUBLISH_BODY, { baseUrl });
+    }
+    expect(calls.map((c) => [c.url, c.auth])).toEqual([
+      ['http://127.0.0.1:18082/', 'Bearer tk_registered'],
+      ['HTTP://127.0.0.1:18082/', undefined],
+      ['http://localhost:18082/', undefined],
+    ]);
+  });
 });
 
 /**
+ * A `fetch` rejection before any answer, as each runtime raises it (probed on
+ * Bun 1.4.5 and Node 26): Bun sets the transport code on the error itself and
+ * keeps the request URL under `path`; Node's undici says `fetch failed` and
+ * nests the reason, its code included, on `cause`.
+ */
+const bunRejection = (code: string, message: string) => (url: string) =>
+  Object.assign(new TypeError(message), { code, path: url, errno: 0 });
+const nodeRejection = (code: string, message: string) => () =>
+  new TypeError('fetch failed', { cause: Object.assign(new Error(message), { code }) });
+
+type Rejection = readonly [label: string, make: (url: string) => Error, rendered: string];
+
+/** `captureFetch` with every request rejecting as `make` raises it. */
+const captureRejections = (make: Rejection[1]) =>
+  captureFetch((call) => {
+    throw make(call.url);
+  });
+
+/**
+ * Rejections that show the request never left: a refused connection, a host
+ * that did not resolve, a TLS certificate the handshake rejected (each
+ * certificate shape as measured against a loopback HTTPS listener, which
+ * logged no request).
+ */
+const UNSENT: readonly Rejection[] = [
+  [
+    'refused (Bun)',
+    bunRejection(
+      'ECONNREFUSED',
+      'ECONNREFUSED: Unable to connect. Is the computer able to access the url?',
+    ),
+    'ECONNREFUSED: Unable to connect. Is the computer able to access the url?',
+  ],
+  [
+    'refused (Bun, its earlier `ConnectionRefused` code)',
+    bunRejection('ConnectionRefused', 'Unable to connect. Is the computer able to access the url?'),
+    'Unable to connect. Is the computer able to access the url?',
+  ],
+  [
+    'unresolvable (Bun)',
+    bunRejection('ENOTFOUND', 'getaddrinfo ENOTFOUND ntfy.test'),
+    'getaddrinfo ENOTFOUND ntfy.test',
+  ],
+  [
+    'briefly unresolvable (Bun)',
+    bunRejection('EAI_AGAIN', 'getaddrinfo EAI_AGAIN ntfy.test'),
+    'getaddrinfo EAI_AGAIN ntfy.test',
+  ],
+  [
+    'refused (Node)',
+    nodeRejection('ECONNREFUSED', 'connect ECONNREFUSED 127.0.0.1:443'),
+    'fetch failed (connect ECONNREFUSED 127.0.0.1:443)',
+  ],
+  [
+    'refused on every address `localhost` resolves to (Node)',
+    () =>
+      new TypeError('fetch failed', {
+        cause: Object.assign(
+          new AggregateError([
+            Object.assign(new Error('connect ECONNREFUSED ::1:8080'), { code: 'ECONNREFUSED' }),
+            Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8080'), {
+              code: 'ECONNREFUSED',
+            }),
+          ]),
+          { code: 'ECONNREFUSED' },
+        ),
+      }),
+    'fetch failed (connect ECONNREFUSED ::1:8080, connect ECONNREFUSED 127.0.0.1:8080)',
+  ],
+  [
+    'unresolvable (Node)',
+    nodeRejection('ENOTFOUND', 'getaddrinfo ENOTFOUND ntfy.test'),
+    'fetch failed (getaddrinfo ENOTFOUND ntfy.test)',
+  ],
+  [
+    'briefly unresolvable (Node)',
+    nodeRejection('EAI_AGAIN', 'getaddrinfo EAI_AGAIN ntfy.test'),
+    'fetch failed (getaddrinfo EAI_AGAIN ntfy.test)',
+  ],
+  [
+    'rejected for a self-signed certificate (Bun)',
+    bunRejection('DEPTH_ZERO_SELF_SIGNED_CERT', 'self signed certificate'),
+    'self signed certificate',
+  ],
+  [
+    'rejected for a certificate from an untrusted CA (Bun)',
+    bunRejection('UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'unable to verify the first certificate'),
+    'unable to verify the first certificate',
+  ],
+  [
+    'rejected for a chain ending in an untrusted root (Bun)',
+    bunRejection('SELF_SIGNED_CERT_IN_CHAIN', 'self signed certificate in certificate chain'),
+    'self signed certificate in certificate chain',
+  ],
+  [
+    'rejected for an expired certificate (Bun)',
+    bunRejection('CERT_HAS_EXPIRED', 'certificate has expired'),
+    'certificate has expired',
+  ],
+  [
+    'rejected for a certificate not yet valid (Bun)',
+    bunRejection('CERT_NOT_YET_VALID', 'certificate is not yet valid'),
+    'certificate is not yet valid',
+  ],
+  [
+    'rejected for a certificate naming another host (Bun)',
+    (url) =>
+      Object.assign(
+        new TypeError(
+          `ERR_TLS_CERT_ALTNAME_INVALID fetching "${url}". For more information, pass \`verbose: true\` in the second argument to fetch()`,
+        ),
+        { code: 'ERR_TLS_CERT_ALTNAME_INVALID', path: url, errno: 0 },
+      ),
+    'ERR_TLS_CERT_ALTNAME_INVALID',
+  ],
+  [
+    'rejected for a self-signed certificate (Node)',
+    nodeRejection(
+      'DEPTH_ZERO_SELF_SIGNED_CERT',
+      'self-signed certificate; if the root CA is installed locally, try running Node.js with --use-system-ca',
+    ),
+    'fetch failed (self-signed certificate; if the root CA is installed locally, try running Node.js with --use-system-ca)',
+  ],
+  [
+    'rejected for a certificate from an untrusted CA (Node)',
+    nodeRejection(
+      'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+      'unable to verify the first certificate; if the root CA is installed locally, try running Node.js with --use-system-ca',
+    ),
+    'fetch failed (unable to verify the first certificate; if the root CA is installed locally, try running Node.js with --use-system-ca)',
+  ],
+  [
+    'rejected for a chain ending in an untrusted root (Node)',
+    nodeRejection('SELF_SIGNED_CERT_IN_CHAIN', 'self-signed certificate in certificate chain'),
+    'fetch failed (self-signed certificate in certificate chain)',
+  ],
+  [
+    'rejected for an expired certificate (Node)',
+    nodeRejection('CERT_HAS_EXPIRED', 'certificate has expired'),
+    'fetch failed (certificate has expired)',
+  ],
+  [
+    'rejected for a certificate not yet valid (Node)',
+    nodeRejection(
+      'CERT_NOT_YET_VALID',
+      'certificate is not yet valid or the system clock is incorrect',
+    ),
+    'fetch failed (certificate is not yet valid or the system clock is incorrect)',
+  ],
+  [
+    'rejected for a certificate naming another host (Node)',
+    nodeRejection(
+      'ERR_TLS_CERT_ALTNAME_INVALID',
+      "Hostname/IP does not match certificate's altnames: IP: 127.0.0.1 is not in the cert's list: ",
+    ),
+    "fetch failed (Hostname/IP does not match certificate's altnames: IP: 127.0.0.1 is not in the cert's list: )",
+  ],
+];
+
+/**
+ * Rejections that can follow a request ntfy read and acted on: a reset, a
+ * closed socket, an unknown shape. A TLS handshake sent to a plain-HTTP port is
+ * a reset too, which no code tells apart from any other: Bun raises the `reset
+ * (Bun)` rejection unchanged, Node its own wording under the same code.
+ */
+const MAYBE_SENT: readonly Rejection[] = [
+  [
+    'reset (Bun)',
+    bunRejection(
+      'ECONNRESET',
+      'ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()',
+    ),
+    'ECONNRESET: The socket connection was closed unexpectedly',
+  ],
+  [
+    'reset (Node)',
+    nodeRejection('ECONNRESET', 'read ECONNRESET'),
+    'fetch failed (read ECONNRESET)',
+  ],
+  [
+    'closed by the other side (Node)',
+    nodeRejection('UND_ERR_SOCKET', 'other side closed'),
+    'fetch failed (other side closed)',
+  ],
+  ['failed with no transport code', () => new TypeError('fetch failed'), 'fetch failed'],
+  [
+    'reset during a TLS handshake with a plain-HTTP port (Node)',
+    nodeRejection(
+      'ECONNRESET',
+      'Client network socket disconnected before secure TLS connection was established',
+    ),
+    'fetch failed (Client network socket disconnected before secure TLS connection was established)',
+  ],
+];
+
+/**
  * The error the retry boundary, the logs, and the caller read from a `fetch`
- * rejection carries no request URL, and nothing else about the failure changes.
+ * rejection carries no request URL. Its message is the runtime's own words plus
+ * the reason Node nests on `cause`, and it keeps the error's name and transport
+ * code.
  */
 describe('NtfyService fetch rejections carry no request URL', () => {
   afterEach(() => {
@@ -424,28 +706,83 @@ describe('NtfyService fetch rejections carry no request URL', () => {
     expect(err.cause).toBe(controller.signal.reason);
   });
 
-  it('passes a `fetch failed` rejection that quotes no URL through untouched, and retries it', async () => {
+  it('renders a `fetch failed` rejection with the reason undici nests on `cause`, and retries it', async () => {
     vi.useFakeTimers();
     const svc = new NtfyService({
       ...makeConfig([{ baseUrl: 'https://ntfy.test' }]),
       maxRetries: 1,
     });
-    const fetchFailed = new TypeError('fetch failed', {
-      cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), {
-        code: 'ECONNREFUSED',
-      }),
-    });
     const { calls } = captureFetch(() => {
-      throw fetchFailed;
+      throw new TypeError('fetch failed', {
+        cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:1'), {
+          code: 'ECONNREFUSED',
+        }),
+      });
     });
     const { outcome } = await runOnFakeClock(svc.fetch({ topic: TOPIC }));
     const { error } = outcome as { error: Error };
 
     expect(calls).toHaveLength(2);
-    expect(error.cause).toBe(fetchFailed);
-    expect(fetchFailed.message).toBe('fetch failed');
-    expect(error.message).toBe('fetch failed (failed after 2 attempts)');
+    expect(error.message).toBe(
+      'fetch failed (connect ECONNREFUSED 127.0.0.1:1) (failed after 2 attempts)',
+    );
+    expect(error.cause).toBeInstanceOf(TypeError);
+    expect(error.cause).toMatchObject({
+      name: 'TypeError',
+      code: 'ECONNREFUSED',
+      message: 'fetch failed (connect ECONNREFUSED 127.0.0.1:1)',
+    });
+    // The reason is in the message now; nothing else of the original rides along.
+    expect((error.cause as Error).cause).toBeUndefined();
     expect(isUpstreamUnreachable(error)).toBe(true);
+  });
+
+  it.each([...UNSENT, ...MAYBE_SENT])(
+    'renders a poll whose connection was %s, retried, with no topic anywhere in the error',
+    async (_label, rejection, rendered) => {
+      vi.useFakeTimers();
+      const svc = new NtfyService({
+        ...makeConfig([{ baseUrl: 'https://ntfy.test' }]),
+        maxRetries: 1,
+      });
+      const { calls } = captureRejections(rejection);
+      const { outcome } = await runOnFakeClock(svc.fetch({ topic: TOPIC, since: '10m' }));
+      const { error } = outcome as { error: Error };
+
+      expect(calls).toHaveLength(2);
+      expect(error.message).toBe(`${rendered} (failed after 2 attempts)`);
+      expect(error.cause).toMatchObject({ name: 'TypeError', message: rendered });
+      expect(Object.hasOwn(error.cause as Error, 'path')).toBe(false);
+      expect(isUpstreamUnreachable(error)).toBe(true);
+      const carried = everythingIn(error);
+      expect(carried).not.toContain(TOPIC);
+      expect(carried).not.toContain('since=');
+      expect(carried).not.toContain('verbose');
+    },
+  );
+
+  describe.each([
+    ['clear', (svc: NtfyService) => svc.manage(TOPIC, 'seq_1', 'clear')],
+    ['delete', (svc: NtfyService) => svc.manage(TOPIC, 'seq_1', 'delete')],
+  ] as const)('a %s', (_operation, call) => {
+    it.each([UNSENT[0], UNSENT[4]] as Rejection[])(
+      'whose connection was %s is rendered the same way, with no topic anywhere in the error',
+      async (_label, rejection, rendered) => {
+        vi.useFakeTimers();
+        const svc = new NtfyService({
+          ...makeConfig([{ baseUrl: 'https://ntfy.test' }]),
+          maxRetries: 1,
+        });
+        const { calls } = captureRejections(rejection);
+        const { outcome } = await runOnFakeClock(call(svc));
+        const { error } = outcome as { error: Error };
+
+        expect(calls).toHaveLength(2);
+        expect(new URL(calls[0]?.url ?? '').pathname).toContain(TOPIC);
+        expect(error.message).toBe(`${rendered} (failed after 2 attempts)`);
+        expect(everythingIn(error)).not.toContain(TOPIC);
+      },
+    );
   });
 });
 
@@ -1631,7 +1968,8 @@ describe('NtfyService cancellation vs timeout', () => {
       requestTimeoutMs: 20,
     });
     captureFetch(abortAwareResponder);
-    const err = (await svc.publish(PUBLISH_BODY).catch((e: unknown) => e)) as Error;
+    // A clear: a publish that times out is never resent (see #68 below).
+    const err = (await svc.manage('alerts', 'seq_1', 'clear').catch((e: unknown) => e)) as Error;
     expect(getErrorCode(err)).not.toBe(JsonRpcErrorCode.RequestCancelled);
     expect(err.message).toContain('Timeout');
     // Retry-exhausted, so the network classifier still claims it.
@@ -1999,31 +2337,37 @@ describe('NtfyService a 200 reply that fails mid-read', () => {
 
   it('reports a reply the deadline cuts off after earlier attempts got no answer', async () => {
     // Three 15 s attempts that never see headers, then a 200 whose body stalls into the deadline.
+    // A clear: a publish is never resent once an attempt may have reached ntfy (#68).
     let attempt = 0;
     const { calls } = captureFetch((captured) => {
       attempt += 1;
       return attempt < 4 ? abortAwareResponder(captured) : stalledBodyResponder(captured);
     });
     const { elapsed, outcome } = await runOnFakeClock(
-      retryingService(15_000).publish(PUBLISH_BODY),
+      retryingService(15_000).manage('alerts', 'seq_1', 'clear'),
     );
     expect(elapsed).toBe(CALL_DEADLINE_MS);
     expect(calls).toHaveLength(4);
     const { error } = outcome as { error: Failure };
     expect(error.data).toMatchObject({ reason: 'upstream_malformed', retryable: false });
-    expect(error.message).toMatch(/^The publish was answered with HTTP 200, but reading the reply/);
+    expect(error.message).toMatch(/^The clear was answered with HTTP 200, but reading the reply/);
     expect(error.message).toMatch(/\(failed after 4 attempts\)$/);
   });
 
-  it('keeps a headers-less timeout on a publish retried, as unreachable', async () => {
-    // Non-goal of #43: before any status line, ntfy may never have taken the request.
-    const { calls } = captureFetch(abortAwareResponder);
-    const { outcome } = await runOnFakeClock(retryingService(50).publish(PUBLISH_BODY));
-    expect(calls).toHaveLength(4);
-    const { error } = outcome as { error: Failure };
-    expect(error.message).toMatch(/^Timeout \(failed after 4 attempts\)$/);
-    expect(isUpstreamUnreachable(error)).toBe(true);
-  });
+  it.each(['clear', 'delete'] as const)(
+    'keeps a headers-less timeout on a %s retried, as unreachable',
+    async (operation) => {
+      // A repeated clear or delete changes nothing on a device; a publish is not resent (#68).
+      const { calls } = captureFetch(abortAwareResponder);
+      const { outcome } = await runOnFakeClock(
+        retryingService(50).manage('alerts', 'seq_1', operation),
+      );
+      expect(calls).toHaveLength(4);
+      const { error } = outcome as { error: Failure };
+      expect(error.message).toMatch(/^Timeout \(failed after 4 attempts\)$/);
+      expect(isUpstreamUnreachable(error)).toBe(true);
+    },
+  );
 
   it.each([
     ['reset mid-body', resetBodyResponder(NODE_RESET)],
@@ -2036,6 +2380,183 @@ describe('NtfyService a 200 reply that fails mid-read', () => {
     expect(error.message).toMatch(/\(failed after 4 attempts\)$/);
     expect(error.data?.reason).toBeUndefined();
     expect(isUpstreamUnreachable(error)).toBe(true);
+  });
+});
+
+/**
+ * ntfy dispatches a publish before it writes its answer, so a publish whose
+ * answer never arrived may already be out, `email` and `call` included (#68).
+ * It is resent only when the transport code shows it never left — a refused
+ * connection, a host that did not resolve, or a TLS certificate the handshake
+ * rejected. Every other failure before an answer (a reset, a closed socket,
+ * the per-attempt timeout, the call deadline) fails after that attempt as
+ * `upstream_malformed`, not retryable. A clear, a delete, and a poll keep every
+ * retry.
+ */
+describe('NtfyService a publish that got no answer (#68)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** At the default `NTFY_MAX_RETRIES`, so four requests is the whole ladder. */
+  const retrying = (requestTimeoutMs = 1000) =>
+    new NtfyService({
+      ...makeConfig([{ baseUrl: 'https://ntfy.test' }]),
+      requestTimeoutMs,
+      maxRetries: 3,
+    });
+
+  type Failure = Error & { cause?: unknown; data?: Record<string, unknown> };
+
+  const unanswered = (cause: string) =>
+    `The publish got no answer and may already have been delivered: ${cause}.`;
+
+  it.each(MAYBE_SENT)(
+    'fails a publish whose connection was %s as `upstream_malformed`, sent once',
+    async (_label, rejection, rendered) => {
+      const { calls } = captureRejections(rejection);
+      const { elapsed, outcome } = await runOnFakeClock(retrying().publish(PUBLISH_BODY));
+      expect(elapsed).toBe(0);
+      expect(calls).toHaveLength(1);
+      const { error } = outcome as { error: Failure };
+      expect(getErrorCode(error)).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data).toMatchObject({ reason: 'upstream_malformed', retryable: false });
+      expect(error.message).toBe(unanswered(rendered));
+      expect(error.message).not.toContain('verbose');
+      expect(error.cause).toMatchObject({ message: rendered });
+      expect(isUpstreamUnreachable(error)).toBe(false);
+    },
+  );
+
+  it.each(UNSENT)(
+    'retries a publish whose connection was %s to exhaustion, as unreachable',
+    async (_label, rejection, rendered) => {
+      const { calls } = captureRejections(rejection);
+      const { outcome } = await runOnFakeClock(retrying().publish(PUBLISH_BODY));
+      expect(calls).toHaveLength(4);
+      const { error } = outcome as { error: Failure };
+      expect(error.message).toBe(`${rendered} (failed after 4 attempts)`);
+      expect(getErrorCode(error)).toBeUndefined();
+      expect(isUpstreamUnreachable(error)).toBe(true);
+    },
+  );
+
+  it.each([
+    ['Bun', UNSENT[0], MAYBE_SENT[0]],
+    ['Node', UNSENT[4], MAYBE_SENT[1]],
+  ] as [string, Rejection, Rejection][])(
+    'stops at a reset that follows a refused attempt (%s): two requests',
+    async (_runtime, [, refused], [, reset, rendered]) => {
+      let attempt = 0;
+      const { calls } = captureFetch((call) => {
+        attempt += 1;
+        throw (attempt === 1 ? refused : reset)(call.url);
+      });
+      const { outcome } = await runOnFakeClock(retrying().publish(PUBLISH_BODY));
+      expect(calls).toHaveLength(2);
+      const { error } = outcome as { error: Failure };
+      expect(error.data).toMatchObject({ reason: 'upstream_malformed', retryable: false });
+      expect(error.message).toBe(unanswered(rendered));
+    },
+  );
+
+  it('fails a publish whose headers never arrive at the per-attempt timeout, sent once', async () => {
+    const { calls } = captureFetch(abortAwareResponder);
+    const { elapsed, outcome } = await runOnFakeClock(retrying(50).publish(PUBLISH_BODY));
+    // The 50 ms per-attempt timer, not three more attempts and not the 50 s deadline.
+    expect(elapsed).toBe(50);
+    expect(calls).toHaveLength(1);
+    const { error } = outcome as { error: Failure };
+    expect(getErrorCode(error)).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({ reason: 'upstream_malformed', retryable: false });
+    expect(error.message).toBe(
+      unanswered('it did not finish within the 50 ms request timeout (NTFY_REQUEST_TIMEOUT_MS)'),
+    );
+    expect(isUpstreamUnreachable(error)).toBe(false);
+  });
+
+  it('fails a publish the call deadline cuts off before any answer as `upstream_malformed`, sent once', async () => {
+    // A per-attempt timeout past the 50 s call deadline, so the deadline is the clock that fires.
+    const { calls } = captureFetch(abortAwareResponder);
+    const { elapsed, outcome } = await runOnFakeClock(retrying(60_000).publish(PUBLISH_BODY));
+    expect(elapsed).toBe(CALL_DEADLINE_MS);
+    expect(calls).toHaveLength(1);
+    const { error } = outcome as { error: Failure };
+    expect(getErrorCode(error)).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({
+      reason: 'upstream_malformed',
+      retryable: false,
+      retryAttempts: 1,
+      deadlineMs: CALL_DEADLINE_MS,
+    });
+    expect(error.message).toBe(
+      `${unanswered('ntfy publish exceeded its 50000ms retry deadline')} (failed after 1 attempt)`,
+    );
+  });
+
+  it('reports a publish the deadline cuts off after a retried 503 as `upstream_malformed`', async () => {
+    // A 503 asking for 20 s, then a second attempt that gets nothing before the deadline.
+    let attempt = 0;
+    const { calls } = captureFetch((call) => {
+      attempt += 1;
+      return attempt === 1
+        ? new Response('{"code":50301,"http":503,"error":"service unavailable"}', {
+            status: 503,
+            headers: { 'content-type': 'application/json', 'retry-after': '20' },
+          })
+        : abortAwareResponder(call);
+    });
+    const { elapsed, outcome } = await runOnFakeClock(retrying(60_000).publish(PUBLISH_BODY));
+    expect(elapsed).toBe(CALL_DEADLINE_MS);
+    expect(calls).toHaveLength(2);
+    const { error } = outcome as { error: Failure };
+    expect(error.data).toMatchObject({ reason: 'upstream_malformed', retryAttempts: 2 });
+    expect(error.message).toMatch(
+      /^The publish got no answer and may already have been delivered: /,
+    );
+    expect(error.message).toMatch(/\(failed after 2 attempts\)$/);
+  });
+
+  it('settles a publish the caller cancels before any answer as RequestCancelled, after one request', async () => {
+    const controller = new AbortController();
+    const { calls } = captureFetch((call) => {
+      setTimeout(() => controller.abort(), 20);
+      return abortAwareResponder(call);
+    });
+    const { elapsed, outcome } = await runOnFakeClock(
+      retrying(60_000).publish(PUBLISH_BODY, { signal: controller.signal }),
+    );
+    expect(elapsed).toBe(20);
+    expect(calls).toHaveLength(1);
+    const { error } = outcome as { error: Failure };
+    expect(getErrorCode(error)).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(error.message).toBe('The ntfy request was cancelled by the caller.');
+    expect(error.data?.reason).toBeUndefined();
+  });
+
+  const RETRIED = [
+    ['clear', (svc: NtfyService) => svc.manage('alerts', 'seq_1', 'clear')],
+    ['delete', (svc: NtfyService) => svc.manage('alerts', 'seq_1', 'delete')],
+    ['poll', (svc: NtfyService) => svc.fetch({ topic: 'alerts' })],
+  ] as const;
+
+  describe.each(RETRIED)('a %s keeps every retry', (_operation, call) => {
+    it.each([MAYBE_SENT[0], MAYBE_SENT[1]] as Rejection[])(
+      'on a connection %s before any answer: four requests, unreachable',
+      async (_label, rejection, rendered) => {
+        const { calls } = captureRejections(rejection);
+        const { outcome } = await runOnFakeClock(call(retrying()));
+        expect(calls).toHaveLength(4);
+        const { error } = outcome as { error: Failure };
+        expect(error.message).toBe(`${rendered} (failed after 4 attempts)`);
+        expect(error.data?.reason).toBeUndefined();
+        expect(isUpstreamUnreachable(error)).toBe(true);
+      },
+    );
   });
 });
 
@@ -2148,7 +2669,9 @@ describe('NtfyService call deadline', () => {
     ['ntfy delete', (svc: NtfyService) => svc.manage('alerts', 'seq_1', 'delete')],
   ] as const;
 
-  it.each(LABELLED_CALLS)(
+  // A publish the deadline cuts off before any answer is `upstream_malformed` (#68), its
+  // message naming the deadline in the same words — see 'a publish that got no answer'.
+  it.each(LABELLED_CALLS.filter(([label]) => label !== 'ntfy publish'))(
     'names the round trip as %j, not a class method, when the deadline ends it',
     async (label, call) => {
       const svc = new NtfyService({

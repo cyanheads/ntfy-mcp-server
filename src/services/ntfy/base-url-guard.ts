@@ -1,15 +1,22 @@
 /**
- * @fileoverview Validation for the per-call `base_url` override. Two layers,
- * deliberately split:
+ * @fileoverview The base URL rule, and validation for the per-call `base_url`
+ * override. `checkBaseUrl` is the rule every base URL meets — a per-call
+ * `base_url`, `NTFY_BASE_URL`, and each `NTFY_SERVERS` `baseUrl`: it parses as
+ * an absolute `http:`/`https:` URL, carries no credentials (`user:password@`),
+ * and has no `?` or `#` anywhere in its text, since every request URL is built
+ * by appending a path to the base as text and a query or fragment would
+ * capture it. The config schema renders a refusal as a startup failure naming
+ * the variable; the override takes two layers, deliberately split:
  *
- *  - **Always on** — `assertAbsoluteHttpUrl` parses the override and rejects
- *    anything that is not an absolute `http:`/`https:` URL, and any URL that
- *    carries credentials (`user:password@`): credentials reach ntfy only from
- *    a registered server's auth fields. The advertised contract is "absolute
- *    URL", so a malformed value fails at the boundary with an actionable
- *    message instead of surfacing as an opaque `fetch` error several layers
- *    down. Every tool runs it through `normalizeBaseOverride`, above its consent
- *    gate. No rejection quotes the raw value, which can hold a password.
+ *  - **Always on** — `assertAbsoluteHttpUrl` renders a refusal as a
+ *    `ValidationError`. The advertised contract is "absolute URL", so a
+ *    malformed value fails at the boundary with an actionable message instead
+ *    of surfacing as an opaque `fetch` error, or a misrouted request, several
+ *    layers down. Every tool runs it through `normalizeBaseOverride`, above its
+ *    consent gate, and `NtfyService` runs it again before matching the base to
+ *    a registered server's credentials. No rejection quotes the raw value — not
+ *    its scheme (a scheme-less `user:password@host` parses with the username
+ *    there), not its query (ntfy's `auth` parameter carries credentials).
  *  - **Opt-in (`NTFY_BLOCK_PRIVATE_HOSTS`)** — `assertPublicHost` resolves the
  *    host and rejects loopback, private, link-local, and unspecified
  *    addresses. Off by default so stdio and homelab deployments that point at
@@ -63,9 +70,10 @@ export function withoutTrailingSlashes(url: string): string {
  *
  * Also runs the synchronous guard, `assertAbsoluteHttpUrl`. Every tool calls
  * this above `confirmAction`, so a value it refuses — credentials in it, a
- * non-HTTP scheme, no parse at all — fails before a consent prompt, a consent
- * record, or a request can carry it. The DNS-based `assertPublicHost` stays in
- * `NtfyService`, past the gate: the stretch above it runs twice and does no I/O.
+ * non-HTTP scheme, a query or fragment, no parse at all — fails before a
+ * consent prompt, a consent record, or a request can carry it. The DNS-based
+ * `assertPublicHost` stays in `NtfyService`, past the gate: the stretch above
+ * it runs twice and does no I/O.
  */
 export function normalizeBaseOverride(raw: string | undefined): string | undefined {
   if (!raw) return;
@@ -137,47 +145,89 @@ export function isReservedAddress(address: string): boolean {
   return RESERVED_RANGES.check(address, isIPv4(address) ? 'ipv4' : 'ipv6');
 }
 
+/**
+ * What `checkBaseUrl` found: the parsed URL, or the first rule the value
+ * breaks, in the order they are checked. Only the last two faults carry the
+ * host: a value that does not parse has none, and a non-HTTP scheme can be a
+ * scheme-less username, so neither names anything.
+ */
+export type BaseUrlCheck =
+  | { ok: true; url: URL }
+  | { ok: false; fault: 'not_absolute' | 'unsupported_scheme' }
+  | { ok: false; fault: 'credentials_in_url' | 'query_or_fragment'; host: string };
+
+/** Why a base URL was refused — the `fault` of a failed {@link BaseUrlCheck}. */
+export type BaseUrlFault = Extract<BaseUrlCheck, { ok: false }>['fault'];
+
+/**
+ * Check one base URL against the rule every entry point applies: it parses as
+ * an absolute URL, its scheme is `http:` or `https:` (any case), it carries no
+ * credentials (a non-empty username or password, however spelled or encoded;
+ * an empty userinfo such as `https://@host` carries none and passes), and its
+ * text holds no `?` and no `#`. The last reads the text, not the parsed
+ * `search` and `hash`: a bare `?` or `#` parses to empty ones, yet still
+ * captures the path a request appends to the base. No normalization: the
+ * caller keeps the value as written.
+ */
+export function checkBaseUrl(raw: string): BaseUrlCheck {
+  const url = URL.parse(raw);
+  if (!url) return { ok: false, fault: 'not_absolute' };
+  if (!ALLOWED_PROTOCOLS.has(url.protocol)) return { ok: false, fault: 'unsupported_scheme' };
+  if (url.username || url.password) {
+    return { ok: false, fault: 'credentials_in_url', host: url.host };
+  }
+  if (raw.includes('?') || raw.includes('#')) {
+    return { ok: false, fault: 'query_or_fragment', host: url.host };
+  }
+  return { ok: true, url };
+}
+
 /** Recovery hint for a `base_url` that carries credentials. */
 const USERINFO_HINT =
   'Remove the `user:password@` part of `base_url`: credentials never travel in the URL. To reach a server that needs them, ask the operator to register it in `NTFY_SERVERS` with `authToken`, or `authUsername` + `authPassword`, and pass its registered URL as `base_url`.';
 
+/** Recovery hint for a `base_url` that carries a query string or fragment. */
+const QUERY_OR_FRAGMENT_HINT =
+  'Remove the `?` or `#` and everything after it from `base_url`, keeping any path prefix the server is mounted under. Credentials never travel in the URL: to reach a server that needs them, ask the operator to register it in `NTFY_SERVERS` with `authToken`, or `authUsername` + `authPassword`, and pass its registered URL as `base_url`.';
+
 /**
- * Parse a `base_url` override, enforce the `http:`/`https:` scheme, and refuse
- * credentials in it. Unconditional — a relative or non-HTTP value can never
- * reach a working ntfy server, so it is a caller mistake worth naming
- * precisely.
+ * Hold a `base_url` override to the base URL rule (`checkBaseUrl`), throwing a
+ * `ValidationError` marked `baseUrlRejected` for the first rule it breaks.
+ * Unconditional — no such value can reach a working ntfy server at the path a
+ * request means, so it is a caller mistake worth naming precisely.
  *
- * Credentials (a non-empty username or password, however spelled or encoded)
- * are refused: they reach ntfy only from this server's own configuration, which
- * scopes them to the registered base they belong to, never from a URL. An empty
- * userinfo (`https://@host`) carries none and passes. The messages quote no raw
- * value: a value that does not parse
- * cannot be split into credential and host, so none of it is quoted, and the
- * other two name only the scheme or the host.
+ * Credentials reach ntfy only from this server's own configuration, which
+ * scopes them to the registered base they belong to, never from a URL. The
+ * messages quote no raw value: a value that does not parse cannot be split into
+ * credential and host, a non-HTTP scheme can be a scheme-less username, and a
+ * query can hold ntfy's `auth` parameter, so the most any message names is the
+ * host.
  */
 export function assertAbsoluteHttpUrl(raw: string): URL {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    throw validationError('base_url is not an absolute URL.', {
-      ...REJECTION_MARKER,
-      recovery: { hint: BASE_URL_HINT },
-    });
+  const check = checkBaseUrl(raw);
+  if (check.ok) return check.url;
+  switch (check.fault) {
+    case 'not_absolute':
+      throw validationError('base_url is not an absolute URL.', {
+        ...REJECTION_MARKER,
+        recovery: { hint: BASE_URL_HINT },
+      });
+    case 'unsupported_scheme':
+      throw validationError(
+        'base_url uses an unsupported scheme; only http: and https: are accepted.',
+        { ...REJECTION_MARKER, recovery: { hint: BASE_URL_HINT } },
+      );
+    case 'credentials_in_url':
+      throw validationError(
+        `base_url carries credentials (user:password@) for host "${check.host}"; a base URL may not carry them.`,
+        { ...REJECTION_MARKER, recovery: { hint: USERINFO_HINT } },
+      );
+    case 'query_or_fragment':
+      throw validationError(
+        `base_url carries a query string or fragment (? or #) for host "${check.host}"; a base URL may not carry either.`,
+        { ...REJECTION_MARKER, recovery: { hint: QUERY_OR_FRAGMENT_HINT } },
+      );
   }
-  if (!ALLOWED_PROTOCOLS.has(url.protocol)) {
-    throw validationError(`base_url uses an unsupported scheme (${url.protocol}).`, {
-      ...REJECTION_MARKER,
-      recovery: { hint: BASE_URL_HINT },
-    });
-  }
-  if (url.username || url.password) {
-    throw validationError(
-      `base_url carries credentials (user:password@) for host "${url.host}"; a base URL may not carry them.`,
-      { ...REJECTION_MARKER, recovery: { hint: USERINFO_HINT } },
-    );
-  }
-  return url;
 }
 
 /**

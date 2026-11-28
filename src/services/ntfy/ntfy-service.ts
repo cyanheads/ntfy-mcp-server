@@ -8,6 +8,15 @@
  * base forward that base's credentials, anything else goes out unauthenticated
  * to avoid leaking credentials to arbitrary hosts the agent picks.
  *
+ * Once ntfy has answered a publish, clear, or delete with a 2xx, a reply that
+ * cannot be read fails as `upstream_malformed` instead of being resent. A
+ * publish goes further: ntfy acts on it before it answers, so one that got no
+ * answer at all — a reset, a closed socket, a timeout — may already be out, and
+ * it is resent only when the failure shows it never left: a refused connection,
+ * a host that did not resolve, or a TLS certificate the handshake rejected. A
+ * clear or delete that got no answer is retried, since repeating one changes
+ * nothing a subscriber sees, and so is a poll.
+ *
  * Overrides are also validated before they are dereferenced: absolute
  * `http(s)` form always, plus a public-address requirement and a redirect block
  * when `NTFY_BLOCK_PRIVATE_HOSTS` is on — see `base-url-guard.ts`.
@@ -80,9 +89,15 @@ export const CALL_DEADLINE_MS = 50_000;
  * deadline expiry by `withRetry`, a caller abort by `NtfyService.run`, and a
  * failed read of a publish or clear/delete reply by `parseReply`.
  *
- * A rejection of `fetch` itself passes through {@link withoutRequestUrl}
- * before anything reads it — the redirect check, the retry boundary and its
- * log records, the caller — so the error that leaves carries no request URL.
+ * A rejection of `fetch` itself is a request that got no answer. An abort
+ * reason leaves as it is; a transport failure leaves as
+ * {@link transportFailure} renders it, before anything reads it — the redirect
+ * check, the retry boundary and its log records, the caller — so the error
+ * that leaves carries no request URL and names what Node nests on `cause`.
+ * With `sendOnce` (a publish), every rejection but one that proves the request
+ * never left (see {@link NEVER_SENT}) fails as {@link unanswered} instead of
+ * reaching the retry boundary as transient, since the request may already have
+ * taken effect.
  */
 async function timedFetch<T>(
   url: string,
@@ -90,20 +105,26 @@ async function timedFetch<T>(
   timeoutMs: number,
   attemptSignal: AbortSignal,
   read: (response: Response) => Promise<T>,
+  opts: {
+    /** The operation's name, set for a request that must reach ntfy at most once. */
+    sendOnce?: string;
+  } = {},
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new AttemptTimeout(timeoutMs)), timeoutMs);
+  const signal = AbortSignal.any([controller.signal, attemptSignal]);
   try {
     let response: Response;
     try {
-      response = await fetch(url, {
-        ...init,
-        signal: AbortSignal.any([controller.signal, attemptSignal]),
-      });
+      response = await fetch(url, { ...init, signal });
     } catch (err) {
-      const failure = withoutRequestUrl(err);
-      throw init.redirect === 'error' && isBlockedRedirect(failure)
-        ? refusedRedirect(url, failure)
+      // An aborted `fetch` rejects with the abort reason, which the boundaries above match.
+      const failure = signal.aborted ? err : transportFailure(err);
+      if (init.redirect === 'error' && isBlockedRedirect(failure)) {
+        throw refusedRedirect(url, failure);
+      }
+      throw opts.sendOnce !== undefined && !neverSent(failure)
+        ? unanswered(opts.sendOnce, failure)
         : failure;
     }
     // Outside the redirect check: once ntfy has answered, an error `read`
@@ -117,8 +138,8 @@ async function timedFetch<T>(
 /**
  * The per-attempt timer's abort reason, which `fetch` and a body still being
  * read both reject with. Its message stays the bare `Timeout` a retried-out
- * round trip has always reported; the class lets a failed reply read name the
- * clock that cut it off.
+ * round trip has always reported; the class lets a failed reply read, and a
+ * publish that got no answer, name the clock that cut it off.
  */
 class AttemptTimeout extends Error {
   readonly timeoutMs: number;
@@ -152,22 +173,110 @@ function refusedRedirect(url: string, cause: unknown): McpError {
 const REQUEST_URL_CLAUSE = ' fetching "';
 
 /**
- * `err`, carrying no request URL. A `fetch` rejection worded
- * `<Code> fetching "<url>". For more information, pass `verbose: true` …`
- * becomes a fresh error holding only `<Code>` — what precedes the clause, which
- * runs to the end of the message — with the original `name` and `code`, so the
- * retry boundary and the classifiers read it as before, and with no `cause`,
- * stack, or other property of the original. Any other value is returned as it
- * is: an abort reason must reach `withRetry` and `NtfyService.run` unchanged.
+ * A transport failure `fetch` rejected with, as the fresh error the retry
+ * boundary, its log records, and the caller read: the original `name`, the
+ * transport code (see {@link transportCode}) as `code`, and a message that is
+ * {@link readFailureCause}'s rendering — the runtime's own words plus the
+ * reason Node's undici nests on `cause` (`fetch failed (connect ECONNREFUSED
+ * 127.0.0.1:8080)`). Neither runtime's reason holds more of the request URL
+ * than the host and port; Bun's wording `<Code> fetching "<url>". For more
+ * information, pass `verbose: true` …` keeps only `<Code>`, what precedes the
+ * clause, which runs to the end of the message. Nothing else of the original
+ * comes along: no `cause`, stack, or the request URL Bun keeps under `path`.
+ * A value that is not an `Error` is returned as it is.
  */
-function withoutRequestUrl(err: unknown): unknown {
+function transportFailure(err: unknown): unknown {
   if (!(err instanceof Error)) return err;
   const clauseAt = err.message.indexOf(REQUEST_URL_CLAUSE);
-  if (clauseAt === -1) return err;
-  const stripped = new TypeError(err.message.slice(0, clauseAt));
-  stripped.name = err.name;
-  const { code } = err as { code?: unknown };
-  return code === undefined ? stripped : Object.assign(stripped, { code });
+  const failure = new TypeError(
+    clauseAt === -1 ? readFailureCause(err) : err.message.slice(0, clauseAt),
+  );
+  failure.name = err.name;
+  const code = transportCode(err);
+  return code === undefined ? failure : Object.assign(failure, { code });
+}
+
+/** The code a `fetch` rejection carries: on the error itself in Bun, on the `cause` undici nests in Node. */
+function transportCode(err: Error): string | undefined {
+  const own = (err as { code?: unknown }).code;
+  if (typeof own === 'string') return own;
+  const nested = (err.cause as { code?: unknown } | undefined)?.code;
+  return typeof nested === 'string' ? nested : undefined;
+}
+
+/**
+ * Transport codes that show a request never left this process. A code joins
+ * only when it proves that: the connection was refused (`ConnectionRefused` is
+ * Bun's earlier spelling), the host did not resolve, or the server's TLS
+ * certificate was rejected — by an OpenSSL X.509 verification result during
+ * the handshake, or by the runtime's host-name check right after it, before the
+ * request is written. A certificate is checked only on a new connection,
+ * before any request on it. Every other failure — a reset, a socket the other
+ * side closed, a code this set does not know, an abort — can follow a request
+ * the server read and acted on, and Bun and Node alike raise the same reset
+ * whether or not it was read; a TLS handshake sent to a plain-HTTP port is one
+ * of those resets.
+ */
+const NEVER_SENT = new Set([
+  'ECONNREFUSED',
+  'ConnectionRefused',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  // The X.509 verification results Node documents (doc/api/tls.md, "X509 certificate error codes").
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_CRL',
+  'UNABLE_TO_DECRYPT_CERT_SIGNATURE',
+  'UNABLE_TO_DECRYPT_CRL_SIGNATURE',
+  'UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY',
+  'CERT_SIGNATURE_FAILURE',
+  'CRL_SIGNATURE_FAILURE',
+  'CERT_NOT_YET_VALID',
+  'CERT_HAS_EXPIRED',
+  'CRL_NOT_YET_VALID',
+  'CRL_HAS_EXPIRED',
+  'ERROR_IN_CERT_NOT_BEFORE_FIELD',
+  'ERROR_IN_CERT_NOT_AFTER_FIELD',
+  'ERROR_IN_CRL_LAST_UPDATE_FIELD',
+  'ERROR_IN_CRL_NEXT_UPDATE_FIELD',
+  'OUT_OF_MEM',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'CERT_CHAIN_TOO_LONG',
+  'CERT_REVOKED',
+  'INVALID_CA',
+  'PATH_LENGTH_EXCEEDED',
+  'INVALID_PURPOSE',
+  'CERT_UNTRUSTED',
+  'CERT_REJECTED',
+  'HOSTNAME_MISMATCH',
+  // The host-name check Bun and Node run on the certificate once the handshake completes.
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+
+function neverSent(failure: unknown): boolean {
+  const code = (failure as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'string' && NEVER_SENT.has(code);
+}
+
+/**
+ * The failure for a request that must reach ntfy at most once — a publish —
+ * and got no answer, for any reason but one {@link NEVER_SENT} names (a refused
+ * connection, an unresolved host, a rejected TLS certificate): ntfy dispatches
+ * a publish before it answers, so it may already be out, and a resend would
+ * deliver it again. `ServiceUnavailable` with the reason a reply that could
+ * not be read takes, `upstream_malformed`, marked `retryable: false`, which
+ * `withRetry` fails on the first attempt. A call deadline that cut the attempt
+ * off is reported as this answer by `lastAnswerOnDeadline`; a caller abort
+ * still surfaces as `RequestCancelled` through `NtfyService.run`.
+ */
+function unanswered(operation: string, failure: unknown): McpError {
+  return serviceUnavailable(
+    `The ${operation} got no answer and may already have been delivered: ${readFailureCause(failure)}.`,
+    { reason: 'upstream_malformed', retryable: false },
+    { cause: failure },
+  );
 }
 
 function buildAuthHeader(entry: NtfyServerEntry): string | undefined {
@@ -285,12 +394,13 @@ function fileStoreFailure(err: McpError): McpError {
 /**
  * Recognize the rejection `fetch` raises when `redirect: 'error'` is set and
  * the upstream answers with a 3xx. The wording differs by runtime (undici
- * nests `unexpected redirect` under `cause`; Bun's message is its code,
- * `UnexpectedRedirect`), so the whole cause chain is scanned for the one word
- * both share. A miss only costs the clearer message — the redirect is refused
- * either way. Applied only to a rejection of `fetch` itself, never to an error
- * raised reading ntfy's answer, and only once {@link withoutRequestUrl} has
- * taken the request URL out of it, so only the runtime's own wording is read.
+ * nests `unexpected redirect` under `cause`, which {@link transportFailure}
+ * folds into the message; Bun's message is its code, `UnexpectedRedirect`), so
+ * the whole cause chain is scanned for the one word both share. A miss only
+ * costs the clearer message — the redirect is refused either way. Applied only
+ * to a rejection of `fetch` itself, never to an error raised reading ntfy's
+ * answer, and only once {@link transportFailure} has taken the request URL out
+ * of it, so only the runtime's own wording is read.
  */
 function isBlockedRedirect(err: unknown): boolean {
   for (let cursor: unknown = err; cursor; cursor = (cursor as { cause?: unknown }).cause) {
@@ -340,12 +450,12 @@ export class NtfyService {
   /**
    * Resolve the base URL for one call and decide what the transport may do
    * with it. A caller-supplied override is validated here — the choke point
-   * every service call shares — by the full guard: parse, scheme, and
-   * credentials (`assertAbsoluteHttpUrl`), then the opt-in public-address check.
+   * every service call shares — by the full guard: parse, scheme, credentials,
+   * and query or fragment (`assertAbsoluteHttpUrl`), before the credentials
+   * lookup, then the opt-in public-address check.
    * The tools run the synchronous part earlier too, in `normalizeBaseOverride`
    * above their consent gate, so a refused value never reaches a prompt.
-   * Configured bases are the operator's own choice, validated at config load
-   * (credentials included), so they skip it.
+   * Configured bases meet the same rule at config load, so they skip it.
    */
   private async resolveBase(override?: string, signal?: AbortSignal): Promise<ResolvedBase> {
     if (override === undefined) {
@@ -382,7 +492,10 @@ export class NtfyService {
    * beside the quota the same response reported. A `200` whose body is not
    * that envelope, or cannot be read in full, fails without a resend — see
    * `parseReply` — and so does ntfy's 500 to a publish it stores as a file —
-   * see `fileStoreFailure`.
+   * see `fileStoreFailure`. So does a request that got no answer at all, unless
+   * the connection was refused, the host did not resolve, or the TLS handshake
+   * rejected the certificate — see `unanswered`; a 429 or another 5xx is still
+   * retried, since ntfy answered it.
    */
   async publish(
     body: NtfyPublishRequest,
@@ -424,6 +537,7 @@ export class NtfyService {
             }
             return await parseReply<NtfyPublishResponse>(response, 'publish');
           },
+          { sendOnce: 'publish' },
         ),
       'ntfy publish',
       opts.signal,
@@ -728,11 +842,14 @@ function retryAfterCutShort(err: unknown, attempts: number): unknown {
  * it, the last attempt already got ntfy's answer — a 429, a 5xx, a damaged
  * poll body or reply. The same holds when the deadline fires while a publish
  * or clear/delete `200` is still being read: `parseReply` has already turned
- * that read into the `upstream_malformed` answer. Report the answer, marked
- * exhausted the way running out of attempts marks it, so it classifies as what
- * ntfy said (`rate_limited`, `upstream_malformed`) rather than as an
- * unreachable server. A deadline that fired before any answer has none to
- * report and stays the framework's `Timeout`
+ * that read into the `upstream_malformed` answer. And when it fires before a
+ * publish got any answer, `unanswered` has turned that attempt into the same
+ * `upstream_malformed`, since the publish may already be out. Report the
+ * answer, marked exhausted the way running out of attempts marks it, so it
+ * classifies as what ntfy said (`rate_limited`, `upstream_malformed`) rather
+ * than as an unreachable server. A deadline that fired before a clear, delete,
+ * or poll got any answer, or between attempts that never reached ntfy, has
+ * nothing to report and stays the framework's `Timeout`
  * (`data.reason: 'retry_deadline_exceeded'`).
  */
 function lastAnswerOnDeadline(err: unknown): unknown {
@@ -834,21 +951,35 @@ async function parseReply<T>(
 }
 
 /**
- * What cut a reply read short, for the error message: the per-attempt timer by
- * its setting, the call deadline by `withRetry`'s own wording, and a transport
- * failure by the runtime's error plus the cause it nests — Node's undici says
- * only `terminated` and keeps the reason (`other side closed`) on `cause`. Bun's
- * advice to pass `verbose: true` to `fetch()` is dropped: the caller reading this
- * cannot act on it.
+ * What cut a request or its reply read short, for the error message: the
+ * per-attempt timer by its setting, the call deadline by `withRetry`'s own
+ * wording, and a transport failure by the runtime's error plus the cause it
+ * nests — Node's undici says only `fetch failed` or `terminated` and keeps the
+ * reason (`connect ECONNREFUSED 127.0.0.1:8080`, `other side closed`) on
+ * `cause`. Bun's advice to pass `verbose: true` to `fetch()` is dropped: the
+ * caller reading this cannot act on it.
  */
 function readFailureCause(err: unknown): string {
   if (err instanceof AttemptTimeout) {
     return `it did not finish within the ${err.timeoutMs} ms request timeout (NTFY_REQUEST_TIMEOUT_MS)`;
   }
   if (!(err instanceof Error)) return String(err);
-  const nested = err.cause instanceof Error ? ` (${err.cause.message})` : '';
+  const reason = err.cause instanceof Error ? causeText(err.cause) : '';
   const message = err.message.replace(/\s*For more information, pass `verbose: true`.*$/s, '');
-  return `${message.replace(/\.$/, '')}${nested}`;
+  return `${message.replace(/\.$/, '')}${reason ? ` (${reason})` : ''}`;
+}
+
+/**
+ * A nested cause's message, or, for the `AggregateError` with no message that
+ * Node raises when every address a host name resolves to refused (`localhost`
+ * as `::1` and `127.0.0.1`), each address's own.
+ */
+function causeText(cause: Error): string {
+  if (cause.message || !(cause instanceof AggregateError)) return cause.message;
+  return cause.errors
+    .filter((each): each is Error => each instanceof Error)
+    .map((each) => each.message)
+    .join(', ');
 }
 
 /** An HTTP `Date` header value as Unix seconds; `undefined` when absent or unparseable. */

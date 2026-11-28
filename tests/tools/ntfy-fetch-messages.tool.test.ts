@@ -618,6 +618,29 @@ describe('ntfyFetchMessages handler', () => {
     expect(JSON.stringify(result)).not.toMatch(/probeuser|pwSECRET/);
   });
 
+  /** #67: an empty `200` from a host that answers the misrouted path would read as an empty window. */
+  it.each(['http://127.0.0.1:18080?auth=QSECRET', 'http://127.0.0.1:18080#'])(
+    'refuses the query or fragment `base_url` %j before any request, naming the host at most (#67)',
+    async (base_url) => {
+      freshService();
+      const upstream = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(async () => new Response('', { status: 200 }));
+      const result = await runToolContract(ntfyFetchMessages, { topic: 'alerts', base_url });
+      expect(upstream).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringContaining('"127.0.0.1:18080"'),
+          data: { baseUrlRejected: true, recovery: { hint: expect.any(String) } },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain('query string or fragment');
+      expect(JSON.stringify(result)).not.toContain('QSECRET');
+    },
+  );
+
   it('maps a retry-exhausted network error to `upstream_unreachable`', async () => {
     const svc = freshService();
     vi.spyOn(svc, 'fetch').mockRejectedValue(

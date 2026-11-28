@@ -352,7 +352,11 @@ describe('ntfySearchEmojiTags behind NTFY_ENABLE_EMOJI_TAGS', () => {
     expect(def).toMatchObject({ name: 'ntfy_search_emoji_tags' });
   });
 
-  it('fails to load, naming the variable, on an unrecognized value', async () => {
-    await expect(loadWith('maybe')).rejects.toThrow(/NTFY_ENABLE_EMOJI_TAGS/);
+  it('loads disabled on an unrecognized value, which the config parse in setup() reports', async () => {
+    const def = await loadWith('maybe');
+    expect(MARKER.every((key) => key in def)).toBe(true);
+    // The module registry `loadWith` reset, so this parse starts with nothing cached.
+    const { getServerConfig } = await import('@/config/server-config.js');
+    expect(() => getServerConfig()).toThrow(/NTFY_ENABLE_EMOJI_TAGS \(enableEmojiTags\)/);
   });
 });

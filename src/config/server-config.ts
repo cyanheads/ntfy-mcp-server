@@ -13,12 +13,17 @@
  *    `NTFY_AUTH_USERNAME`, `NTFY_AUTH_PASSWORD`) — convenience for the
  *    common one-server case, expressed internally as a single-entry registry.
  *
- * Credentials live in those auth fields only: a base URL carrying them
- * (`https://user:password@host`) fails startup, naming the fields to move them
- * to, and no startup message quotes a base URL.
+ * Every base URL meets the rule in `base-url-guard.ts` (`checkBaseUrl`): an
+ * absolute `http://` or `https://` URL, with no credentials and no query or
+ * fragment. One that breaks it fails startup with a banner line naming the
+ * variable — for credentials, naming the auth fields to move them to, which is
+ * the only place they live. No startup message quotes a base URL or any part of
+ * one, its scheme included.
  *
- * `NTFY_ENABLE_EMOJI_TAGS` is parsed on its own by `isEmojiTagsEnabled()`,
- * since it is read at module load rather than inside `createApp()`.
+ * `NTFY_ENABLE_EMOJI_TAGS` (`enableEmojiTags`) is read at module load through
+ * `isEmojiTagsEnabled()`, which parses that variable alone and takes an
+ * unrecognized value as off; `getServerConfig()` validates it with the rest,
+ * so `setup()`'s call is what fails startup on an invalid value.
  * `NTFY_CLAMP_LIMITS` (`clampLimits`) is read through `getServerConfig()` on
  * every `tools/list` and every `limit` and `wait_seconds` parse (`limit-clamp.ts`), so `setup()`'s
  * own call is what fails startup on an invalid value.
@@ -29,35 +34,44 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { normalizeEnv, parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 import { configurationError } from '@cyanheads/mcp-ts-core/errors';
 
-import { withoutEmptyUserinfo, withoutTrailingSlashes } from '@/services/ntfy/base-url-guard.js';
+import {
+  type BaseUrlFault,
+  checkBaseUrl,
+  withoutEmptyUserinfo,
+  withoutTrailingSlashes,
+} from '@/services/ntfy/base-url-guard.js';
 
-/**
- * The `params.reason` of the issue an entry's `baseUrl` raises when it carries
- * credentials. The entry schema cannot tell which variable the entry came
- * from, so `formatIssues` words the fields to move them to.
- */
-const CREDENTIALS_IN_URL = 'credentials_in_url';
-
-/**
- * True for a URL that parses with a username or a password. One that does not
- * parse is `.url()`'s to report — Zod runs this check either way.
- */
-function carriesCredentials(raw: string): boolean {
-  const url = URL.parse(raw);
-  return Boolean(url && (url.username || url.password));
-}
+/** ASCII tab, LF, and CR, which the URL parser deletes wherever they fall; the stored base drops them too. */
+const TAB_OR_NEWLINE = /[\t\n\r]/g;
 
 const NtfyServerEntrySchema = z
   .object({
+    /**
+     * The base URL rule (`checkBaseUrl`) refuses a value as an issue carrying
+     * its `params.baseUrlFault` and no part of the value; the entry schema
+     * cannot tell which variable the entry came from, so `formatIssues` words
+     * the refusal. The stored base is trimmed, drops tabs and line breaks,
+     * trailing slashes, and an empty userinfo, and keeps everything else as
+     * written — case, port, IDN form — so it is the text every request URL,
+     * returned `url`, and credentials lookup is built from.
+     */
     baseUrl: z
       .string()
-      .url()
-      .refine((u) => !carriesCredentials(u), {
-        message: 'The base URL carries credentials (user:password@).',
-        params: { reason: CREDENTIALS_IN_URL },
+      .trim()
+      .superRefine((u, ctx) => {
+        const check = checkBaseUrl(u);
+        if (!check.ok) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'The base URL breaks the base URL rule.',
+            params: { baseUrlFault: check.fault },
+          });
+        }
       })
-      .transform((u) => withoutEmptyUserinfo(withoutTrailingSlashes(u)))
-      .describe('Base URL of the ntfy server (no trailing slash, no credentials).'),
+      .transform((u) => withoutEmptyUserinfo(withoutTrailingSlashes(u.replace(TAB_OR_NEWLINE, ''))))
+      .describe(
+        'Base URL of the ntfy server: absolute http(s), no credentials, no query or fragment (stored without a trailing slash).',
+      ),
     authToken: z
       .string()
       .min(1)
@@ -143,15 +157,17 @@ const ServerConfigSchema = z.object({
     .describe(
       "When true, a count above its per-call cap — a tool's `limit`, or `ntfy_fetch_messages`' `wait_seconds` (cap 40) — is served as the cap with a notice; when false, the schema advertises and enforces a maximum at the cap instead.",
     ),
+  enableEmojiTags: z
+    .stringbool()
+    .default(true)
+    .describe('When false, `ntfy_search_emoji_tags` is disabled and no other surface names it.'),
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 
-const EmojiTagsFlagSchema = z.object({
-  enabled: z
-    .stringbool()
-    .default(true)
-    .describe('When false, `ntfy_search_emoji_tags` is disabled and no other surface names it.'),
+/** The emoji-tags gate alone: an unrecognized value reads as off, and `getServerConfig()` in `setup()` reports it. */
+const EmojiTagsGateSchema = z.object({
+  enabled: ServerConfigSchema.shape.enableEmojiTags.catch(false),
 });
 
 let _config: ServerConfig | undefined;
@@ -166,12 +182,14 @@ export function getServerConfig(): ServerConfig {
  * Whether `ntfy_search_emoji_tags` is offered (`NTFY_ENABLE_EMOJI_TAGS`,
  * default `true`). Parsed apart from `getServerConfig()` because definition
  * modules read it at load, before `createApp()` can render a
- * `ConfigurationError` as the startup banner — so an invalid value of any
- * other `NTFY_*` variable must not surface here. `parseEnvConfig` reads blank
- * and whole-value `${…}` placeholder values as unset, as `normalizeEnv` does.
+ * `ConfigurationError` as the startup banner — so it never throws: an
+ * unrecognized value reads as off, and the invalid value, like one of any other
+ * `NTFY_*` variable, is reported by `getServerConfig()` in `setup()`.
+ * `parseEnvConfig` reads blank and whole-value `${…}` placeholder values as
+ * unset, as `normalizeEnv` does.
  */
 export function isEmojiTagsEnabled(): boolean {
-  _emojiTagsEnabled ??= parseEnvConfig(EmojiTagsFlagSchema, {
+  _emojiTagsEnabled ??= parseEnvConfig(EmojiTagsGateSchema, {
     enabled: 'NTFY_ENABLE_EMOJI_TAGS',
   }).enabled;
   return _emojiTagsEnabled;
@@ -193,6 +211,7 @@ interface RawEnv {
   NTFY_BLOCK_PRIVATE_HOSTS?: string | undefined;
   NTFY_CLAMP_LIMITS?: string | undefined;
   NTFY_DEFAULT_TOPIC?: string | undefined;
+  NTFY_ENABLE_EMOJI_TAGS?: string | undefined;
   NTFY_MAX_RETRIES?: string | undefined;
   NTFY_REQUEST_TIMEOUT_MS?: string | undefined;
   NTFY_SERVERS?: string | undefined;
@@ -217,6 +236,7 @@ function loadFromEnv(rawEnv: Record<string, string | undefined>): ServerConfig {
     maxRetries: env.NTFY_MAX_RETRIES,
     blockPrivateHosts: env.NTFY_BLOCK_PRIVATE_HOSTS,
     clampLimits: env.NTFY_CLAMP_LIMITS,
+    enableEmojiTags: env.NTFY_ENABLE_EMOJI_TAGS,
   });
 
   if (!result.success) {
@@ -277,20 +297,35 @@ function formatIssues(issues: z.ZodIssue[], env: RawEnv): string {
     const envVar = usingRegistry
       ? envVarForRegistryPath(issue.path)
       : envVarForSingleServerPath(path);
-    const message =
-      issue.code === 'custom' && issue.params?.reason === CREDENTIALS_IN_URL
-        ? credentialsInUrlMessage(usingRegistry)
-        : issue.message;
+    const fault: BaseUrlFault | undefined =
+      issue.code === 'custom' ? issue.params?.baseUrlFault : undefined;
+    const message = fault ? baseUrlFaultMessage(fault, usingRegistry) : issue.message;
     return envVar ? `  - ${envVar} (${path}): ${message}` : `  - ${path}: ${message}`;
   });
   return `Server config validation failed:\n${lines.join('\n')}`;
 }
 
-/** The fix for a base URL carrying credentials, worded for the variable it came from. */
-function credentialsInUrlMessage(usingRegistry: boolean): string {
-  return usingRegistry
-    ? "The URL carries credentials (user:password@); remove them from it and set them as this entry's `authUsername` + `authPassword`, or `authToken`."
-    : 'The URL carries credentials (user:password@); remove them from it and set them as NTFY_AUTH_USERNAME + NTFY_AUTH_PASSWORD, or NTFY_AUTH_TOKEN.';
+/**
+ * The fix for a base URL the rule refused, worded for the variable it came
+ * from. Fixed text: none quotes the value, nor its scheme — `admin:<password>@host`
+ * parses with the username as its scheme — nor its query, which can hold
+ * ntfy's `auth` parameter.
+ */
+function baseUrlFaultMessage(fault: BaseUrlFault, usingRegistry: boolean): string {
+  switch (fault) {
+    case 'not_absolute':
+      return 'The URL does not parse as an absolute URL; write it as `http://` or `https://` followed by the host.';
+    case 'unsupported_scheme':
+      return 'The URL does not use the `http://` or `https://` scheme; write it as `http://` or `https://` followed by the host.';
+    case 'credentials_in_url':
+      return usingRegistry
+        ? "The URL carries credentials (user:password@); remove them from it and set them as this entry's `authUsername` + `authPassword`, or `authToken`."
+        : 'The URL carries credentials (user:password@); remove them from it and set them as NTFY_AUTH_USERNAME + NTFY_AUTH_PASSWORD, or NTFY_AUTH_TOKEN.';
+    case 'query_or_fragment':
+      return usingRegistry
+        ? "The URL carries a query string or fragment (? or #); remove it from the URL, keeping any path prefix. Credentials go in this entry's `authUsername` + `authPassword`, or `authToken`, never in the URL."
+        : 'The URL carries a query string or fragment (? or #); remove it from the URL, keeping any path prefix. Credentials go in NTFY_AUTH_USERNAME + NTFY_AUTH_PASSWORD, or NTFY_AUTH_TOKEN, never in the URL.';
+  }
 }
 
 function envVarForSingleServerPath(path: string): string | undefined {
@@ -313,6 +348,8 @@ function envVarForSingleServerPath(path: string): string | undefined {
       return 'NTFY_BLOCK_PRIVATE_HOSTS';
     case 'clampLimits':
       return 'NTFY_CLAMP_LIMITS';
+    case 'enableEmojiTags':
+      return 'NTFY_ENABLE_EMOJI_TAGS';
     default:
       return;
   }

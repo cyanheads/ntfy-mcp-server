@@ -8,11 +8,12 @@
  * no-dedupe guarantee they reflect, default-topic resolution,
  * missing-topic ValidationError,
  * base_url override plus its scheme validation and its refusal above the
- * consent gate (credentials, no parse — no prompt, record, or request), an
+ * consent gate (credentials, query or fragment, no parse — no prompt, record, or request), an
  * empty userinfo asked about and sent as the bare host, format() rendering for both
  * operations, the `quota` enrichment and its `**Quota:**` line in `content[]`,
  * and the consent gate across both round trips — the first round's
- * `input_required` result, its prompt contents, and the consent record it
+ * `input_required` result, its prompt contents (the ntfy server, topic,
+ * `sequence_id`, and operation), and the consent record it
  * stores; the round that redeems that record (accepted, refused, cancelled,
  * schema-invalid, wrong response kind); and every round that must ask again
  * instead of acting (replay, pre-answer, fabricated or malformed id, a record
@@ -40,7 +41,7 @@ import {
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { resetServerConfig } from '@/config/server-config.js';
+import { getServerConfig, resetServerConfig } from '@/config/server-config.js';
 import { ntfyManageMessage } from '@/mcp-server/tools/definitions/ntfy-manage-message.tool.js';
 import { ntfyPublishMessage } from '@/mcp-server/tools/definitions/ntfy-publish-message.tool.js';
 import { initNtfyService, resetNtfyService } from '@/services/ntfy/ntfy-service.js';
@@ -492,6 +493,9 @@ describe('ntfyManageMessage handler', () => {
     it.each([
       ['credentials', 'https://probeuser:pwSECRET@ntfy.example.com', 'credentials'],
       ['a host that does not parse', 'http://probeuser:pwSECRET@[::1', 'not an absolute URL'],
+      // #67: a query can hold ntfy's `auth` parameter.
+      ['a query', 'http://127.0.0.1:18080?auth=pwSECRET', 'query string or fragment'],
+      ['a bare fragment', 'http://127.0.0.1:18080#', 'query string or fragment'],
     ])(
       'refuses one carrying %s without asking first, quoting neither credential',
       async (_label, base_url, says) => {
@@ -1016,8 +1020,9 @@ describe('ntfyManageMessage consent gate', () => {
       ),
     );
     const { message } = confirmRequest(asked);
-    expect(message).toMatch(/^Clear/);
-    expect(message).toContain('message_clear');
+    expect(message).toBe(
+      'Clear ntfy notification `seq_1` on topic `alerts` at `https://ntfy.test`? Subscribers receive a message_clear event.',
+    );
   });
 
   it('names the sequence and topic in code spans in the prompt, and only the sequence, in double quotes, in a decline', async () => {
@@ -1030,7 +1035,7 @@ describe('ntfyManageMessage consent gate', () => {
       ),
     );
     expect(message).toBe(
-      'Delete ntfy notification `__seq__` on topic `_secret_`? Subscribers receive a message_delete event.',
+      'Delete ntfy notification `__seq__` on topic `_secret_` at `https://ntfy.test`? Subscribers receive a message_delete event.',
     );
 
     const err = (await Promise.resolve(
@@ -1208,6 +1213,139 @@ describe('ntfyManageMessage consent gate', () => {
     );
     await expect(declined).rejects.toMatchObject({ data: { reason: 'consent_declined' } });
     await expect(declined).rejects.not.toMatchObject({ isInputRequiredSignal: true });
+  });
+
+  /**
+   * #69: the prompt names the ntfy server the clear or delete goes to. That is
+   * prompt text only: the record binds the request as it did before, so an
+   * approval minted under the earlier wording still redeems.
+   */
+  describe('the server, named in the prompt (#69)', () => {
+    beforeEach(() => {
+      delete process.env.NTFY_SERVERS;
+    });
+    afterEach(() => {
+      delete process.env.NTFY_SERVERS;
+    });
+
+    /** The prompt a first round asks with, on a fresh context. */
+    async function promptFor(overrides: Record<string, unknown>): Promise<string> {
+      const asked = await expectInputRequired(() =>
+        ntfyManageMessage.handler(
+          input(overrides),
+          createMockContext({ errors: ntfyManageMessage.errors }),
+        ),
+      );
+      return confirmRequest(asked).message;
+    }
+
+    /** For a server not built by `fakeUpstream()`: no request may go out on a round that asks. */
+    const noUpstream = () =>
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'));
+
+    const ELSEWHERE = { sequence_id: 'seq1', base_url: 'https://other.example.org' } as const;
+
+    /**
+     * What the gate stored for a delete of `seq1` on `alerts` at
+     * `https://other.example.org` before the prompt named the server: the hash
+     * is the SHA-256 of
+     * `{"base":"https://other.example.org","operation":"delete","sequence_id":"seq1","topic":"alerts"}`,
+     * computed outside the gate.
+     */
+    const ELSEWHERE_RECORD = {
+      operation: 'ntfy_manage_message:delete',
+      clientId: '',
+      subject: '',
+      target: 'https://other.example.org/alerts/seq1',
+      contentHash: 'b9cfa4ad8c8d5b400a422559007d8b43b0960ad9077ec33c8e83b654ebfdda91',
+    };
+
+    it('stores the same record for a delete on another server', async () => {
+      fakeUpstream();
+      const { record } = await askFirst(input(ELSEWHERE));
+      expect(record).toEqual(ELSEWHERE_RECORD);
+    });
+
+    it('deletes on a record minted under the earlier wording', async () => {
+      const upstream = fakeUpstream();
+      const ctx = await roundTwoCtx('0b8f5a52-6a52-4c49-9b4b-6f5e6f0d2a11', ELSEWHERE_RECORD);
+
+      await ntfyManageMessage.handler(input(ELSEWHERE), ctx);
+
+      expect(upstream).toHaveBeenCalledOnce();
+      expect(String(upstream.mock.calls[0]?.[0])).toBe('https://other.example.org/alerts/seq1');
+    });
+
+    it.each([
+      [
+        'delete',
+        'Delete ntfy notification `seq1` on topic `alerts` at `https://ntfy.sh`? Subscribers receive a message_delete event.',
+      ],
+      [
+        'clear',
+        'Clear ntfy notification `seq1` on topic `alerts` at `https://ntfy.sh`? Subscribers receive a message_clear event.',
+      ],
+    ])(
+      'names https://ntfy.sh in a %s prompt when NTFY_BASE_URL is unset and no `base_url` is sent',
+      async (operation, expected) => {
+        delete process.env.NTFY_BASE_URL;
+        resetServerConfig();
+        initNtfyService(getServerConfig());
+        const upstream = noUpstream();
+
+        expect(await promptFor({ sequence_id: 'seq1', operation })).toBe(expected);
+        expect(upstream).not.toHaveBeenCalled();
+      },
+    );
+
+    it('names a per-call server as sent, an empty userinfo and trailing slashes removed', async () => {
+      fakeUpstream();
+      expect(await promptFor({ base_url: 'https://@other.example.org//' })).toBe(
+        'Delete ntfy notification `seq_1` on topic `alerts` at `https://other.example.org`? Subscribers receive a message_delete event.',
+      );
+    });
+
+    it('tells apart registered servers that differ only by port, the first one the default', async () => {
+      delete process.env.NTFY_BASE_URL;
+      process.env.NTFY_SERVERS = JSON.stringify([
+        { baseUrl: 'http://10.0.0.5:8080' },
+        { baseUrl: 'http://10.0.0.5:8081' },
+      ]);
+      resetServerConfig();
+      initNtfyService(getServerConfig());
+      const upstream = noUpstream();
+
+      expect(await promptFor({})).toBe(
+        'Delete ntfy notification `seq_1` on topic `alerts` at `http://10.0.0.5:8080`? Subscribers receive a message_delete event.',
+      );
+      expect(await promptFor({ base_url: 'http://10.0.0.5:8081' })).toBe(
+        'Delete ntfy notification `seq_1` on topic `alerts` at `http://10.0.0.5:8081`? Subscribers receive a message_delete event.',
+      );
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it('keeps a `base_url` with a right-to-left override in its path in one code span, on one line', async () => {
+      fakeUpstream();
+
+      const message = await promptFor({ base_url: 'https://ntfy.example.com/\u{202E}moc.live' });
+
+      expect(message).toBe(
+        'Delete ntfy notification `seq_1` on topic `alerts` at `https://ntfy.example.com/\\u{202E}moc.live`? Subscribers receive a message_delete event.',
+      );
+      expect(message).not.toMatch(/[\r\n\p{Zl}\p{Zp}\p{Cf}]/u);
+      expect(readCommonMark(message)).toBe(
+        'Delete ntfy notification ⟨code_inline:seq_1⟩ on topic ⟨code_inline:alerts⟩ at ⟨code_inline:https://ntfy.example.com/\\u{202E}moc.live⟩? Subscribers receive a message_delete event.',
+      );
+    });
+
+    it('points a declined call at the server as well as the message, since the prompt names both', () => {
+      // The framework puts the declared entry's recovery on the wire for this reason.
+      const recovery = ntfyManageMessage.errors?.find(
+        (e) => e.reason === 'consent_declined',
+      )?.recovery;
+      expect(recovery).toContain('`base_url`');
+      expect(recovery).toContain('`sequence_id`');
+    });
   });
 });
 

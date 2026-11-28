@@ -3,8 +3,9 @@
  * by a spy so each boot can be read back: `./.env` is loaded before the
  * definition modules evaluate, `NTFY_ENABLE_EMOJI_TAGS` wraps
  * `ntfy_search_emoji_tags` in `disabledTool()` and drops the pointer sentence
- * from `instructions`, an invalid value fails at load naming the variable, an
- * invalid `NTFY_BASE_URL` is left for `setup()` (and so the startup banner), and
+ * from `instructions`, an invalid value reads as off at load and fails `setup()`
+ * naming the variable, an invalid `NTFY_BASE_URL` is left for `setup()` (and so
+ * the startup banner), and
  * after `setup()` no log record written for a call carries a topic name.
  * @module tests/index
  */
@@ -149,12 +150,17 @@ describe('src/index.ts', () => {
     await expect(boot()).rejects.toThrow();
   });
 
-  it('fails at load, naming the variable, on an unrecognized flag value', async () => {
+  it('loads with the emoji tool off on an unrecognized flag value, and fails setup() naming it', async () => {
     vi.stubEnv(FLAG, 'maybe');
-    await expect(boot()).rejects.toMatchObject({
-      code: JsonRpcErrorCode.ConfigurationError,
-      message: expect.stringContaining(FLAG),
-    });
+    const options = await boot();
+
+    expect(isDisabled(toolsByName(options).get('ntfy_search_emoji_tags') as object)).toBe(true);
+    expect(() => options.setup?.(undefined as never)).toThrow(
+      expect.objectContaining({
+        code: JsonRpcErrorCode.ConfigurationError,
+        message: expect.stringContaining(`${FLAG} (enableEmojiTags)`),
+      }),
+    );
   });
 
   it.each(['true', 'false'])(
