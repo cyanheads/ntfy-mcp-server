@@ -17,13 +17,13 @@
       "environmentVariables": [
         {
           "name": "NTFY_SERVERS",
-          "description": "JSON array of `{ baseUrl, authToken? | authUsername?+authPassword? }` entries — one per ntfy server. First entry is the default base. A `baseUrl` may not carry `user:password@`; set credentials with the entry's auth fields. Auth is scoped to the entry's `baseUrl`; per-call `base_url` overrides that match a registered base forward that server's auth. Takes precedence over the single-server NTFY_BASE_URL / NTFY_AUTH_* shorthand.",
+          "description": "JSON array of `{ baseUrl, authToken? | authUsername?+authPassword? }` entries — one per ntfy server. First entry is the default base. A `baseUrl` is an absolute `http://` or `https://` URL with no `user:password@` and no `?` or `#`; set credentials with the entry's auth fields. Auth is scoped to the entry's `baseUrl`; per-call `base_url` overrides that match a registered base forward that server's auth. Takes precedence over the single-server NTFY_BASE_URL / NTFY_AUTH_* shorthand.",
           "format": "string",
           "isRequired": false
         },
         {
           "name": "NTFY_BASE_URL",
-          "description": "Single-server shorthand — base URL of the ntfy server (no trailing slash, no `user:password@`; set credentials with the NTFY_AUTH_* variables). Used when NTFY_SERVERS is unset.",
+          "description": "Single-server shorthand — base URL of the ntfy server (an absolute `http://` or `https://` URL, no trailing slash, no `user:password@`, no `?` or `#`; set credentials with the NTFY_AUTH_* variables). Used when NTFY_SERVERS is unset.",
           "format": "string",
           "isRequired": false,
           "default": "https://ntfy.sh"
@@ -61,7 +61,7 @@
         },
         {
           "name": "NTFY_MAX_RETRIES",
-          "description": "Max retry attempts for transient upstream failures (5xx, network, 429).",
+          "description": "Max retry attempts for transient upstream failures (5xx, network, 429). A publish retries only a refused connection, an unresolved host, or a rejected TLS certificate among network failures.",
           "format": "string",
           "isRequired": false,
           "default": "3"
@@ -128,13 +128,13 @@
         },
         {
           "name": "NTFY_SERVERS",
-          "description": "JSON array of `{ baseUrl, authToken? | authUsername?+authPassword? }` entries — one per ntfy server. First entry is the default base. A `baseUrl` may not carry `user:password@`; set credentials with the entry's auth fields. Auth is scoped to the entry's `baseUrl`; per-call `base_url` overrides that match a registered base forward that server's auth. Takes precedence over the single-server NTFY_BASE_URL / NTFY_AUTH_* shorthand.",
+          "description": "JSON array of `{ baseUrl, authToken? | authUsername?+authPassword? }` entries — one per ntfy server. First entry is the default base. A `baseUrl` is an absolute `http://` or `https://` URL with no `user:password@` and no `?` or `#`; set credentials with the entry's auth fields. Auth is scoped to the entry's `baseUrl`; per-call `base_url` overrides that match a registered base forward that server's auth. Takes precedence over the single-server NTFY_BASE_URL / NTFY_AUTH_* shorthand.",
           "format": "string",
           "isRequired": false
         },
         {
           "name": "NTFY_BASE_URL",
-          "description": "Single-server shorthand — base URL of the ntfy server (no trailing slash, no `user:password@`; set credentials with the NTFY_AUTH_* variables). Used when NTFY_SERVERS is unset.",
+          "description": "Single-server shorthand — base URL of the ntfy server (an absolute `http://` or `https://` URL, no trailing slash, no `user:password@`, no `?` or `#`; set credentials with the NTFY_AUTH_* variables). Used when NTFY_SERVERS is unset.",
           "format": "string",
           "isRequired": false,
           "default": "https://ntfy.sh"
@@ -172,7 +172,7 @@
         },
         {
           "name": "NTFY_MAX_RETRIES",
-          "description": "Max retry attempts for transient upstream failures (5xx, network, 429).",
+          "description": "Max retry attempts for transient upstream failures (5xx, network, 429). A publish retries only a refused connection, an unresolved host, or a rejected TLS certificate among network failures.",
           "format": "string",
           "isRequired": false,
           "default": "3"

@@ -57,8 +57,8 @@ Plugin, npm, Docker, and MCPB installs ship it from `skills/`; MCP clients that 
 - Topics are created on first publish — treat the topic name as a secret; anyone who knows it can publish or subscribe
 - Takes `title`, `priority` (1–5), `tags`, `click`, `attach`, `icon`, `filename`, `markdown` (rendered by the web app and the Android app), `delay`, `timezone`, `email`, `call`, `cache`, `firebase`, and up to three action buttons (`view`, `broadcast`, `http`, `copy`); body capped at 4096 bytes, empty body defaults to `triggered`; pass the original `sequence_id` to update a sent message
 - `delay` takes a duration, a Unix timestamp, an RFC 3339 time with its `Z` or `±hh:mm` offset, or a natural-language time; ntfy reads a natural-language time in `timezone` (an IANA zone name) when set, otherwise in its own server's timezone. `email: "yes"` uses the account's primary verified address
-- Publishes with `email`, `call`, or a `broadcast`/`http` button ask the user to confirm the target before sending; declining fails with `consent_declined`
-- A per-call `base_url` gets credentials only if it matches a registered server (`NTFY_BASE_URL` or an `NTFY_SERVERS` entry); otherwise the request is unauthenticated. A base URL may not carry `user:password@`; credentials are set through the auth fields
+- Publishes with `email`, `call`, or a `broadcast`/`http` button ask the user to confirm the target before sending, naming the ntfy server and, when `delay` is set, the delay and timezone; declining fails with `consent_declined`
+- A per-call `base_url` gets credentials only if it matches a registered server (`NTFY_BASE_URL` or an `NTFY_SERVERS` entry); otherwise the request is unauthenticated. A base URL is an absolute `http://` or `https://` URL with no `user:password@` and no `?` or `#`; credentials are set through the auth fields
 - Every successful call reports `quota`: the daily `messages` allowance and the `requests` burst, each with its `limit` and `remaining`, when ntfy reports them (ntfy v2.37.0 and later)
 - Failures carry typed reasons: `payload_too_large` (body, attachment, `title`, combined `tags`, or the request as a whole over ntfy's limits), `invalid_delay`, `invalid_timezone` (a `timezone` ntfy doesn't know, checked only when `delay` is set), `invalid_attachment` (malformed `attach` URL, or `filename` without `attach`), and `unverified_contact` (`email`/`call` without a verified address or number, or without auth), alongside the shared reasons under Features
 
@@ -67,7 +67,7 @@ Plugin, npm, Docker, and MCPB installs ship it from `skills/`; MCP clients that 
 ### `ntfy_manage_message` <sub>tool</sub>
 
 - `operation`: `clear` marks the notification read and dismisses it (subscribers see `message_clear`); `delete` removes it from the drawer (subscribers see `message_delete`)
-- Every call asks the user to confirm the topic, `sequence_id`, and operation first; declining fails with `consent_declined`
+- Every call asks the user to confirm the ntfy server, topic, `sequence_id`, and operation first; declining fails with `consent_declined`
 - Reports `quota` on every successful call, as `ntfy_publish_message` does
 - The original message stays in cache, and repeating an operation is safe; ntfy.sh accepts an unknown `sequence_id`, stricter deployments return `not_found`
 
@@ -102,7 +102,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 ntfy-specific:
 
-- Retrying ntfy client with a per-attempt timeout, and each call capped at 50 s so it settles before an MCP client's 60 s default
+- Retrying ntfy client with a per-attempt timeout, and each call capped at 50 s so it settles before an MCP client's 60 s default; a publish that got no answer is resent only after a refused connection, an unresolved host, or a rejected TLS certificate, since ntfy may already have delivered it
 - Per-server auth: credentials bind to each registered base URL (`NTFY_BASE_URL` or an `NTFY_SERVERS` entry), with bearer-token and basic-auth modes mutually exclusive
 - User confirmation before a clear/delete, or a publish with `email`, `call`, or a `broadcast`/`http` button, on both stdio and Streamable HTTP
 - Optional SSRF guard on `base_url` overrides (`NTFY_BLOCK_PRIVATE_HOSTS`); registered servers are exempt
@@ -111,7 +111,7 @@ ntfy-specific:
 Agent-friendly output:
 
 - Publish and manage echo the resolved topic, ID, and timestamp, and report the remaining `quota`; fetch also echoes the resolved `since` and applied filters
-- Typed `reason` codes let callers branch on failure mode. Shared across the tools and the resource: `forbidden_topic` (ntfy refused the topic with 401/403: missing or insufficient credentials), `rate_limited` (429 after retries; `data.limit` names which limit ntfy hit, when its error says), `upstream_unreachable` (network failure, a 5xx that outlasted retries or whose `Retry-After` the call can't wait out, or no complete answer within the 50 s call deadline; carries `retryAfter` when ntfy sent one), `upstream_malformed` (a reply that isn't ntfy's message format or couldn't be read in full; publish and manage don't retry it, since the event may already be out), `not_ntfy_endpoint` (the answer didn't come from an ntfy topic route: a non-2xx answer without ntfy's JSON error envelope on a status no other reason claims, such as a 404, 405, or 501, or a proxy's 401 or 403, or ntfy's own 40401 `page not found`; the code stays the one the HTTP status maps to, an answer without the envelope names the host the request was sent to, and `ntfy_manage_message` keeps every 404 as `not_found`). `consent_declined`, `not_found`, and the rest are listed per entry
+- Typed `reason` codes let callers branch on failure mode. Shared across the tools and the resource: `forbidden_topic` (ntfy refused the topic with 401/403: missing or insufficient credentials), `rate_limited` (429 after retries; `data.limit` names which limit ntfy hit, when its error says), `upstream_unreachable` (network failure, for a publish only a refused connection, an unresolved host, or a rejected TLS certificate; a 5xx that outlasted retries or whose `Retry-After` the call can't wait out, or no complete answer within the 50 s call deadline; carries `retryAfter` when ntfy sent one), `upstream_malformed` (a reply that isn't ntfy's message format or couldn't be read in full, or for a publish no answer at all, such as a reset connection or a timeout; publish and manage don't retry it, since the event may already be out, and a publish sent with `cache: false` is never stored, so no fetch can show it), `not_ntfy_endpoint` (the answer didn't come from an ntfy topic route: a non-2xx answer without ntfy's JSON error envelope on a status no other reason claims, such as a 404, 405, or 501, or a proxy's 401 or 403, or ntfy's own 40401 `page not found`; the code stays the one the HTTP status maps to, an answer without the envelope names the host the request was sent to, and `ntfy_manage_message` keeps every 404 as `not_found`). `consent_declined`, `not_found`, and the rest are listed per entry
 - Fetch and emoji search report `truncated`, `totalCount`, and a `notice` naming the next step (pass `nextCursor` as `cursor`, advance `offset`)
 
 ## Getting started
@@ -141,14 +141,14 @@ Public ntfy.sh works without an account. Set `NTFY_DEFAULT_TOPIC` so calls can o
 
 | Variable | Description | Default |
 |:---------|:------------|:--------|
-| `NTFY_SERVERS` | JSON array of `{ baseUrl, authToken? \| authUsername?+authPassword? }` entries, one per ntfy server; the first is the default. A `baseUrl` may not carry `user:password@`; startup fails on one. Takes precedence over the single-server vars below. | — |
-| `NTFY_BASE_URL` | Single-server shorthand — base URL of the ntfy server (no trailing slash, no `user:password@`; credentials go in the auth variables below). Used when `NTFY_SERVERS` is unset. | `https://ntfy.sh` |
+| `NTFY_SERVERS` | JSON array of `{ baseUrl, authToken? \| authUsername?+authPassword? }` entries, one per ntfy server; the first is the default. A `baseUrl` is an absolute `http://` or `https://` URL with no `user:password@` and no `?` or `#`; startup fails on one that is not. Takes precedence over the single-server vars below. | — |
+| `NTFY_BASE_URL` | Single-server shorthand — base URL of the ntfy server (an absolute `http://` or `https://` URL, no trailing slash, no `user:password@`, no `?` or `#`; credentials go in the auth variables below). Used when `NTFY_SERVERS` is unset. | `https://ntfy.sh` |
 | `NTFY_DEFAULT_TOPIC` | Topic used when a tool call omits `topic`. | — |
 | `NTFY_AUTH_TOKEN` | Bearer access token (`tk_…`) for the single-server shorthand. Mutually exclusive with `NTFY_AUTH_USERNAME` / `NTFY_AUTH_PASSWORD`. | — |
 | `NTFY_AUTH_USERNAME` | Basic-auth username for the single-server shorthand — required together with `NTFY_AUTH_PASSWORD`. | — |
 | `NTFY_AUTH_PASSWORD` | Basic-auth password for the single-server shorthand — required together with `NTFY_AUTH_USERNAME`. | — |
 | `NTFY_REQUEST_TIMEOUT_MS` | Per-attempt HTTP timeout in milliseconds. Each call is also capped at 50 s across all attempts. | `15000` |
-| `NTFY_MAX_RETRIES` | Max retry attempts for transient upstream failures (5xx, network, 429). | `3` |
+| `NTFY_MAX_RETRIES` | Max retry attempts for transient upstream failures (5xx, network, 429). A publish retries only a refused connection, an unresolved host, or a rejected TLS certificate among network failures. | `3` |
 | `NTFY_BLOCK_PRIVATE_HOSTS` | When `true`, a per-call `base_url` override must resolve to a public address and redirects are not followed. Registered servers are exempt. Turn it on where callers you don't control can reach the server. | `false` |
 | `NTFY_CLAMP_LIMITS` | When `true`, a `limit` above a tool's per-call cap (100 for `ntfy_fetch_messages`, 200 for `ntfy_search_emoji_tags`), or a `wait_seconds` above 40, is served as the cap with a notice, and the schema advertises no maximum. Set to `false` to advertise and enforce the cap as a schema maximum, rejecting a larger value. | `true` |
 | `NTFY_ENABLE_EMOJI_TAGS` | Set to `false` to disable `ntfy_search_emoji_tags`. An unrecognized value fails startup. | `true` |
@@ -161,7 +161,7 @@ Public ntfy.sh works without an account. Set `NTFY_DEFAULT_TOPIC` so calls can o
 | `MCP_REQUEST_STATE_KEY` | Recommended for HTTP. Key (≥ 32 bytes, e.g. `openssl rand -base64 32`, the same on every instance) that seals the consent `requestState` for 900 s; an invalid or expired state is rejected with `-32602` `invalid_request_state`. | — |
 | `STORAGE_PROVIDER_TYPE` | Where consent records live (600 s TTL). Multi-instance HTTP needs shared storage: `filesystem` (shared volume), `supabase`, or `cloudflare-d1`, not `cloudflare-kv`. | `in-memory` |
 | `MCP_LOG_LEVEL` | Log level (RFC 5424). | `info` |
-| `LOGS_DIR` | Directory for file-based logs (Node only; ignored on Workers). | `./logs` |
+| `LOGS_DIR` | Directory for log files (Node.js only). A relative path resolves against the application root, which for an installed server is the server package's own directory. | `<app-root>/logs` |
 | `LOG_TOOL_FAILURE_PAYLOADS` | Log each failed tool call's arguments and result, redacted by key name and capped at `LOG_TOOL_FAILURE_PAYLOAD_MAX_BYTES` (default `16384`). A secret inside a free-form value is not redacted. | `false` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry instrumentation](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry) (spans, metrics, completion logs). | `false` |
 
