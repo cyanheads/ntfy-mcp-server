@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [2.4.3](changelog/2.4.x/2.4.3.md) — 2026-11-27 · 🛡️ Security
+
+A base URL is held to one rule at startup and on every call: absolute http(s), no credentials, no query or fragment. A publish is resent only when the request provably never left, and consent prompts name the ntfy server and a delayed publish's schedule.
+
 ## [2.4.2](changelog/2.4.x/2.4.2.md) — 2026-11-17 · 🛡️ Security
 
 ntfy_fetch_messages gains wait_seconds to wait for the next matching message. Publish and manage results report the remaining ntfy quota, rate_limited errors name the limit hit, a base URL can no longer carry credentials, and consent prompts name the label and payload of each button.
