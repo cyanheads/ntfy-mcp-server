@@ -4,7 +4,7 @@ description: Gates and identifier rules for the ntfy_* tools — choosing the to
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
