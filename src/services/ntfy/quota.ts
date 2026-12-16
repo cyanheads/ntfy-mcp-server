@@ -13,9 +13,7 @@ import type { NtfyQuota } from './types.js';
 
 /** An RFC 9651 bare item, reduced to what a quota reads: an Integer, a String, or any other type, only stepped over. */
 type Item =
-  | { type: 'integer'; value: number }
-  | { type: 'string'; value: string }
-  | { type: 'other' };
+  { type: 'integer'; value: number } | { type: 'string'; value: string } | { type: 'other' };
 
 const OTHER: Item = { type: 'other' };
 
