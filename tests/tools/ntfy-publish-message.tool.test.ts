@@ -3184,6 +3184,8 @@ describe('ntfyPublishMessage consent gate', () => {
 
     it.each([
       ['email', 'an email', { email: WORD }],
+      // Go drops line breaks from base64. A button's are escaped in JSON, so only these values hold one.
+      ['email', 'an email with a line break in base64', { email: '=?utf-8?b?T3Bl\r\nbg==?=' }],
       ['call', 'a call', { call: WORD }],
       ['delay', 'a delay', { delay: WORD }],
       ['timezone', 'a timezone', { delay: '3d', timezone: WORD }],
