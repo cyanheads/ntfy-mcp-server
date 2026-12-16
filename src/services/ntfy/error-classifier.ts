@@ -72,13 +72,14 @@ export function upstreamErrorDetail(body: string): string | undefined {
  * sends — a poll body that is not its JSON message stream, or a publish or
  * clear/delete reply that is not its message envelope or that failed partway
  * through being read (a reset connection, the per-attempt timeout, or the call
- * deadline cutting it off) — and when a publish got no answer at all, for any
+ * deadline cutting it off) — and when a publish may already be out, since ntfy
+ * dispatches it before it answers: one that got no answer at all, for any
  * reason but a refused connection, a host that did not resolve, or a rejected
  * TLS certificate (a reset, a closed socket, the per-attempt timeout, the call
- * deadline): ntfy dispatches a publish before it answers, so it may already be
- * out. It is a `ServiceUnavailable` that can carry the `(failed after N
- * attempts)` suffix, so `isUpstreamUnreachable` would claim it too — handlers
- * check this first.
+ * deadline), and one answered with a 5xx other than a 501, a 503, or the 500
+ * `isFileStoreFailure` claims. It is a `ServiceUnavailable`, on a 504 too, that
+ * can carry the `(failed after N attempts)` suffix, so `isUpstreamUnreachable`
+ * would claim it too — handlers check this first.
  */
 export function isUpstreamMalformed(err: unknown): boolean {
   return (err as { data?: { reason?: unknown } })?.data?.reason === 'upstream_malformed';
@@ -141,9 +142,10 @@ const TRANSIENT_4XX = new Set([408, 425, 429]);
  * `base_url` with a path that is not the server root), or an answer without
  * ntfy's envelope (see `hasNtfyEnvelope`) on a status whose answer is final —
  * a 3xx, a 4xx, or a 501. A 429 and the transient 408 and 425 are left to
- * `rate_limited` and the retry boundary, and so is every other 5xx, which
- * `upstream_unreachable` claims once the retries run out. Every other ntfy
- * envelope is an answer from a topic route, whatever it says.
+ * `rate_limited` and the retry boundary, and so is every other 5xx: on a
+ * publish, any but a 503 is `isUpstreamMalformed`'s, and the rest are
+ * `upstream_unreachable` once the retries run out. Every other ntfy envelope is
+ * an answer from a topic route, whatever it says.
  */
 export function isNotNtfyEndpoint(err: unknown): boolean {
   const code = ntfyErrorCode(err);
@@ -310,11 +312,12 @@ export function isNotFoundCode(code: unknown): boolean {
  * connection, a host that did not resolve, or a rejected TLS certificate, since
  * any other network failure can follow a delivered publish and is
  * `isUpstreamMalformed`'s; from a clear, a delete, or a poll any network
- * failure, a reset or timeout included. An upstream 5xx arrives classified — `Timeout` for a 504 (and for a 408 or 425,
- * which the framework also treats as transient), `ServiceUnavailable` for
- * every other 5xx — since the framework maps no status onto
- * `InternalError`, that code meaning *this* server failed. `InternalError`
- * stays accepted for the classifier's own fallback on an unrecognized throw.
+ * failure, a reset or timeout included. A retried 5xx arrives classified —
+ * `Timeout` for a 504 (and for a 408 or 425, which the framework also treats as
+ * transient), `ServiceUnavailable` for every other 5xx — since the framework
+ * maps no status onto `InternalError`, that code meaning *this* server failed.
+ * From a publish the only retried 5xx is a 503. `InternalError` stays accepted
+ * for the classifier's own fallback on an unrecognized throw.
  *
  * `RateLimited` is excluded even though it is transient and exhausts with the
  * same suffix: a quota is a live server answering, and every ntfy surface
@@ -336,8 +339,8 @@ export function isNotFoundCode(code: unknown): boolean {
  * only when an earlier attempt was really retried, so a first answer arrives
  * with `data.retryAfter` and no suffix: as an over-budget 429 classifies as
  * `rate_limited` without claiming a retry, this one classifies here. A 5xx
- * marked `retryable: false` (a 501, or ntfy's 500 to a publish it stores as a
- * file — `isFileStoreFailure`) was never going to be retried, and stays out.
+ * marked `retryable: false` (a 501, or any 5xx but a 503 to a publish) was
+ * never going to be retried, whatever wait it named, and stays out.
  */
 export function isUpstreamUnreachable(err: unknown): boolean {
   if (isDeadlineExceeded(err)) return true;

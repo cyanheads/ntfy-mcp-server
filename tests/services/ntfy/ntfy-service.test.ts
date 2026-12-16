@@ -7,7 +7,9 @@
  * is not an ntfy message — or fails partway through being read — as
  * `upstream_malformed` without resending it, a publish that got no answer
  * failing once as `upstream_malformed` unless its transport code shows it never
- * left (a clear, a delete, and a poll keep every retry), a `fetch` rejection
+ * left, a publish answered with a 5xx resent only on a 503 (a clear, a delete,
+ * and a poll keep every retry), no failure of the service's own read as an ntfy
+ * rejection by the classifiers, a `fetch` rejection
  * rendered with the reason it nests and no request URL, the
  * `X-Messages-Truncated` replay-cap flag, ntfy's clock read from the poll's
  * `Date` header, upstream error propagation including the
@@ -23,13 +25,24 @@
  * @module tests/services/ntfy/ntfy-service
  */
 
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ServerConfig } from '@/config/server-config.js';
 import {
+  classifyInvalidParams,
   getCode as getErrorCode,
+  isAnonymousSenderRejection,
+  isAuthRejection,
+  isFileStoreFailure,
+  isInvalidSinceRejection,
+  isNotNtfyEndpoint,
+  isRateLimitedCode,
+  isUpstreamMalformed,
   isUpstreamUnreachable,
+  oversizedPublishField,
 } from '@/services/ntfy/error-classifier.js';
 import {
   CALL_DEADLINE_MS,
@@ -53,6 +66,9 @@ const PUBLISH_BODY = { topic: 'alerts', message: 'hi' } as const;
 /** The page example.com answers a poll path and a `POST /` with — no ntfy envelope. */
 const EXAMPLE_PAGE =
   '<!doctype html><html lang=en><head><title>Example Domain</title></head><body><p>This domain is for use in documentation examples.</p></body></html>';
+
+/** ntfy's own 500 `50001`, what ntfy.sh answers a JSON publish carrying `filename` without `attach`. */
+const INTERNAL_ERROR = '{"code":50001,"http":500,"error":"internal server error"}';
 
 function makeConfig(servers: ServerConfig['servers'], blockPrivateHosts = false): ServerConfig {
   return {
@@ -2075,22 +2091,25 @@ describe('NtfyService cancellation vs timeout', () => {
 });
 
 /**
- * A responder that models a real `fetch` whose upstream sent headers and one
- * line, then stalled: the body stays open until the request signal aborts,
- * and then errors with the abort reason — what Bun's and Node's `fetch` both
- * do to a body still being read when the signal fires.
+ * An answer whose body stalls after `sent`, as a real `fetch` yields it: the
+ * body stays open until the request signal aborts, and then errors with the
+ * abort reason — what Bun's and Node's `fetch` both do to a body still being
+ * read when the signal fires.
  */
-function stalledBodyResponder(call: CapturedCall): Response {
+function stalledBody(call: CapturedCall, sent: string, init: ResponseInit): Response {
   const signal = call.signal;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(
-        new TextEncoder().encode('{"id":"a","time":1,"event":"open","topic":"alerts"}\n'),
-      );
+      controller.enqueue(new TextEncoder().encode(sent));
       signal?.addEventListener('abort', () => controller.error(signal.reason), { once: true });
     },
   });
-  return new Response(stream, {
+  return new Response(stream, init);
+}
+
+/** A `200` whose upstream sent headers and one line, then stalled. */
+function stalledBodyResponder(call: CapturedCall): Response {
+  return stalledBody(call, '{"id":"a","time":1,"event":"open","topic":"alerts"}\n', {
     status: 200,
     headers: { 'content-type': 'application/x-ndjson' },
   });
@@ -2564,7 +2583,8 @@ describe('NtfyService a publish that got no answer (#68)', () => {
  * ntfy stores the body of a publish carrying `filename` and no `attach` as a
  * file, and from v2.20.0 fails that write for every JSON publish with its own
  * 500 `50001` (#46). That answer is final: sent once, labelled
- * `invalid_attachment`. Every other 500 keeps the retry ladder.
+ * `invalid_attachment`. Any other 500 or 502 to a publish is final too, but as
+ * `upstream_malformed`, since it can follow a delivery (#71).
  */
 describe('NtfyService a publish ntfy stores as a file (#46)', () => {
   beforeEach(() => {
@@ -2578,8 +2598,6 @@ describe('NtfyService a publish ntfy stores as a file (#46)', () => {
   const retrying = () =>
     new NtfyService({ ...makeConfig([{ baseUrl: 'https://ntfy.test' }]), maxRetries: 3 });
 
-  /** ntfy.sh's answer to a JSON publish carrying `filename` without `attach`. */
-  const INTERNAL_ERROR = '{"code":50001,"http":500,"error":"internal server error"}';
   const answer = (status: number, body: string, contentType: string) => () =>
     new Response(body, { status, headers: { 'content-type': contentType } });
   const fileWriteFailure = answer(500, INTERNAL_ERROR, 'application/json');
@@ -2618,17 +2636,532 @@ describe('NtfyService a publish ntfy stores as a file (#46)', () => {
       { filename: 'probe.txt' },
       answer(502, INTERNAL_ERROR, 'application/json'),
     ],
-  ] as const)('keeps retrying %s, ending unreachable', async (_label, extra, responder) => {
+  ] as const)('fails %s as `upstream_malformed`, sent once', async (_label, extra, responder) => {
     const { calls } = captureFetch(responder);
     const { outcome } = await runOnFakeClock(
       retrying().publish({ topic: 'alerts', message: 'probe', ...extra }),
     );
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(1);
     const { error } = outcome as { error: Failure };
-    expect(error.message).toMatch(/\(failed after 4 attempts\)$/);
-    expect(error.data?.reason).toBeUndefined();
-    expect(error.data?.retryable).toBeUndefined();
+    expect(getErrorCode(error)).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.message).not.toMatch(/failed after/);
+    expect(error.data).toMatchObject({ reason: 'upstream_malformed', retryable: false });
+    expect(isUpstreamUnreachable(error)).toBe(false);
+  });
+
+  it('resends a file publish on a 503, and stops at the failed write behind it', async () => {
+    const answers = [answer(503, 'draining', 'text/plain'), fileWriteFailure];
+    const { calls } = captureFetch(() => (answers.shift() as () => Response)());
+    const { outcome } = await runOnFakeClock(
+      retrying().publish({ topic: 'alerts', message: 'probe', filename: 'probe.txt' }),
+    );
+    expect(calls).toHaveLength(2);
+    const { error } = outcome as { error: Failure };
+    expect(error.data).toMatchObject({ reason: 'invalid_attachment', retryable: false });
+  });
+});
+
+/**
+ * Which answers to a publish are sent again (#71). A 5xx can follow the
+ * delivery: ntfy's own 500 `50001` when its cache write fails after dispatch, a
+ * gateway's 502 or 504 when it loses ntfy's answer. So a publish is resent on a
+ * 503 alone, which says the request was not handled; any other 5xx is final, read
+ * from the status and never from ntfy's envelope. A clear, a delete, and a poll
+ * are resent on every 5xx but a 501.
+ */
+describe('NtfyService a publish answered with a 5xx (#71)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** At the default `NTFY_MAX_RETRIES`, so four requests is the whole ladder. */
+  const retrying = (requestTimeoutMs = 1000) =>
+    new NtfyService({
+      ...makeConfig([{ baseUrl: 'https://ntfy.test' }]),
+      requestTimeoutMs,
+      maxRetries: 3,
+    });
+
+  type Failure = Error & { code?: unknown; data?: Record<string, unknown> };
+
+  /** One answer: its status, its body (a gateway's page unless given), its `Retry-After`. */
+  type Answer = { status: number; body?: string; retryAfter?: string };
+
+  const PAGE = '<html><body><center>nginx</center></body></html>';
+  /** ntfy's own envelopes, texts from `server/errors.go`. */
+  const DRAINING =
+    '{"code":50301,"http":503,"error":"service unavailable: this node is shutting down, please reconnect"}';
+  const SENT: Answer = {
+    status: 200,
+    body: '{"id":"m1","time":1,"event":"message","topic":"alerts"}',
+  };
+
+  /** Answers the n-th request with the n-th of `answers`; the last one repeats. */
+  const inTurn = (...answers: Answer[]) => {
+    let sent = 0;
+    return () => {
+      const {
+        status,
+        body = PAGE,
+        retryAfter,
+      } = answers[Math.min(sent, answers.length - 1)] as Answer;
+      sent += 1;
+      return new Response(body, {
+        status,
+        headers: retryAfter === undefined ? {} : { 'retry-after': retryAfter },
+      });
+    };
+  };
+
+  const publishAgainst = async (...answers: Answer[]) => {
+    const { calls } = captureFetch(inTurn(...answers));
+    const { elapsed, outcome } = await runOnFakeClock(retrying().publish(PUBLISH_BODY));
+    return { calls, elapsed, outcome, error: (outcome as { error: Failure }).error };
+  };
+
+  /** What every final 5xx to a publish carries, whatever its status maps to. */
+  const expectFinal = (error: Failure, status: number) => {
+    expect(getErrorCode(error)).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data).toMatchObject({
+      status,
+      operation: 'publish',
+      topic: 'alerts',
+      reason: 'upstream_malformed',
+      retryable: false,
+    });
+    expect(isUpstreamMalformed(error)).toBe(true);
+  };
+
+  it.each([
+    [
+      "ntfy's own 500 `50001`",
+      { status: 500, body: INTERNAL_ERROR },
+      'ntfy returned HTTP 500: internal server error',
+    ],
+    ['a 500 from a gateway', { status: 500 }, 'ntfy.test returned HTTP 500.'],
+    [
+      "a 500 whose ntfy envelope was cut off, so its code can't be read",
+      { status: 500, body: INTERNAL_ERROR.slice(0, 20) },
+      'ntfy.test returned HTTP 500.',
+    ],
+    ['a 502', { status: 502 }, 'ntfy.test returned HTTP 502.'],
+    [
+      "a 502 carrying ntfy's `50301` envelope, which belongs on a 503",
+      { status: 502, body: DRAINING },
+      'ntfy.test returned HTTP 502.',
+    ],
+    [
+      'a 502 with a `Retry-After`',
+      { status: 502, retryAfter: '2' },
+      'ntfy.test returned HTTP 502.',
+    ],
+    [
+      'a 502 whose `Retry-After` the call could not wait out',
+      { status: 502, retryAfter: '120' },
+      'ntfy.test returned HTTP 502.',
+    ],
+    // The framework maps a 504 to `Timeout`, which the publish contract does not declare.
+    ['a 504', { status: 504 }, 'ntfy.test returned HTTP 504.'],
+    [
+      'a 504 with a `Retry-After`',
+      { status: 504, retryAfter: '2' },
+      'ntfy.test returned HTTP 504.',
+    ],
+    ['a 505', { status: 505 }, 'ntfy.test returned HTTP 505.'],
+    [
+      "ntfy's own 507 `50701`",
+      {
+        status: 507,
+        body: '{"code":50701,"http":507,"error":"cannot publish to UnifiedPush topic without previously active subscriber"}',
+      },
+      'ntfy returned HTTP 507: cannot publish to UnifiedPush topic without previously active subscriber',
+    ],
+    ["Cloudflare's 520", { status: 520 }, 'ntfy.test returned HTTP 520.'],
+    ["Cloudflare's 524", { status: 524 }, 'ntfy.test returned HTTP 524.'],
+    ['a 599', { status: 599 }, 'ntfy.test returned HTTP 599.'],
+  ] as [string, Answer, string][])(
+    'fails on %s as `upstream_malformed`, sent once',
+    async (_label, answer, message) => {
+      const { calls, elapsed, error } = await publishAgainst(answer);
+      expect(calls).toHaveLength(1);
+      expect(elapsed).toBe(0);
+      expectFinal(error, answer.status);
+      expect(error.message).toBe(message);
+      expect(error.data?.body).toBe(answer.body ?? PAGE);
+      expect(error.data?.retryAfter).toBe(answer.retryAfter);
+      expect(isUpstreamUnreachable(error)).toBe(false);
+    },
+  );
+
+  it.each([
+    ['a 503, then a 502', [{ status: 503 }, { status: 502 }], 2],
+    [
+      'a 503, then a 502 with a `Retry-After`',
+      [{ status: 503 }, { status: 502, retryAfter: '2' }],
+      2,
+    ],
+    [
+      "ntfy's own 503 twice, then a 504",
+      [{ status: 503, body: DRAINING }, { status: 503, body: DRAINING }, { status: 504 }],
+      3,
+    ],
+    ['a 429, then a 500', [{ status: 429 }, { status: 500 }], 2],
+    ['a 502, with a 200 waiting behind it', [{ status: 502 }, SENT], 1],
+  ] as [string, Answer[], number][])(
+    'stops at the first final 5xx: %s',
+    async (_label, answers, requests) => {
+      const { calls, error } = await publishAgainst(...answers);
+      expect(calls).toHaveLength(requests);
+      const { status } = answers[requests - 1] as Answer;
+      expectFinal(error, status);
+      // One wording for a final answer, whatever came before it or rode on it.
+      expect(error.message).toBe(`ntfy.test returned HTTP ${status}.`);
+      expect(error.data).not.toHaveProperty('retryAttempts');
+    },
+  );
+
+  it('stops at a 502 that follows a refused connection', async () => {
+    const [, refused] = UNSENT[0] as Rejection;
+    const answer = inTurn({ status: 502 });
+    let attempt = 0;
+    const { calls } = captureFetch((call) => {
+      attempt += 1;
+      if (attempt === 1) throw refused(call.url);
+      return answer();
+    });
+    const { outcome } = await runOnFakeClock(retrying().publish(PUBLISH_BODY));
+    expect(calls).toHaveLength(2);
+    expectFinal((outcome as { error: Failure }).error, 502);
+  });
+
+  describe('a 5xx whose body is cut off keeps the outcome its status names', () => {
+    /** The start of ntfy's `50001` envelope, then nothing. */
+    const cutOff = (status: number) => (call: CapturedCall) =>
+      stalledBody(call, INTERNAL_ERROR.slice(0, 20), { status });
+
+    it.each([500, 502, 504])(
+      'fails on a %i the per-attempt timeout cuts off, sent once',
+      async (status) => {
+        const { calls } = captureFetch(cutOff(status));
+        const { elapsed, outcome } = await runOnFakeClock(retrying(50).publish(PUBLISH_BODY));
+        expect(elapsed).toBe(50);
+        expect(calls).toHaveLength(1);
+        const { error } = outcome as { error: Failure };
+        expectFinal(error, status);
+        expect(error.message).toBe(`ntfy.test returned HTTP ${status}.`);
+        expect(isUpstreamUnreachable(error)).toBe(false);
+      },
+    );
+
+    it.each([500, 502, 504])(
+      'reports a %i the call deadline cuts off as that answer, sent once',
+      async (status) => {
+        // A per-attempt timeout past the 50 s call deadline, so the deadline is the clock that fires.
+        const { calls } = captureFetch(cutOff(status));
+        const { elapsed, outcome } = await runOnFakeClock(retrying(60_000).publish(PUBLISH_BODY));
+        expect(elapsed).toBe(CALL_DEADLINE_MS);
+        expect(calls).toHaveLength(1);
+        const { error } = outcome as { error: Failure };
+        expectFinal(error, status);
+        expect(error.message).toBe(`ntfy.test returned HTTP ${status}. (failed after 1 attempt)`);
+        expect(error.data).toMatchObject({ retryAttempts: 1, deadlineMs: CALL_DEADLINE_MS });
+      },
+    );
+
+    it('reports the 502 the call deadline cuts off after a retried 503', async () => {
+      const answers = [inTurn({ status: 503, retryAfter: '20' }), cutOff(502)];
+      const { calls } = captureFetch((call) =>
+        (answers.shift() as (call: CapturedCall) => Response)(call),
+      );
+      const { elapsed, outcome } = await runOnFakeClock(retrying(60_000).publish(PUBLISH_BODY));
+      expect(elapsed).toBe(CALL_DEADLINE_MS);
+      expect(calls).toHaveLength(2);
+      const { error } = outcome as { error: Failure };
+      expectFinal(error, 502);
+      expect(error.message).toBe('ntfy.test returned HTTP 502. (failed after 2 attempts)');
+    });
+
+    it('settles a cancel that lands while the body is read as RequestCancelled', async () => {
+      const controller = new AbortController();
+      const { calls } = captureFetch((call) => {
+        setTimeout(() => controller.abort(), 20);
+        return cutOff(502)(call);
+      });
+      const { elapsed, outcome } = await runOnFakeClock(
+        retrying(60_000).publish(PUBLISH_BODY, { signal: controller.signal }),
+      );
+      expect(elapsed).toBe(20);
+      expect(calls).toHaveLength(1);
+      const { error } = outcome as { error: Failure };
+      expect(getErrorCode(error)).toBe(JsonRpcErrorCode.RequestCancelled);
+      expect(error.data?.reason).toBeUndefined();
+    });
+  });
+
+  it('keeps the captured page off the wire, with the reason and the status on it', async () => {
+    const { error } = await publishAgainst({ status: 504, body: 'page only the log may hold' });
+    const probe = tool('probe_rethrow', {
+      description: 'Rethrows the service error.',
+      input: z.object({}),
+      output: z.object({}),
+      handler: () => {
+        throw error;
+      },
+    });
+    vi.useRealTimers();
+    const result = await runToolContract(probe, {});
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_malformed', retryable: false, status: 504 },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('page only the log may hold');
+  });
+
+  it.each([
+    ['a 503 from a gateway', { status: 503 }, JsonRpcErrorCode.ServiceUnavailable],
+    [
+      "ntfy's own 503 `50301`",
+      { status: 503, body: DRAINING },
+      JsonRpcErrorCode.ServiceUnavailable,
+    ],
+    ['a 408', { status: 408 }, JsonRpcErrorCode.Timeout],
+    ['a 425', { status: 425 }, JsonRpcErrorCode.Timeout],
+  ] as [string, Answer, JsonRpcErrorCode][])(
+    'resends on %s: four requests, unreachable',
+    async (_label, answer, code) => {
+      const { calls, error } = await publishAgainst(answer);
+      expect(calls).toHaveLength(4);
+      expect(getErrorCode(error)).toBe(code);
+      expect(error.message).toMatch(/\(failed after 4 attempts\)$/);
+      expect(error.data).toMatchObject({ status: answer.status, retryAttempts: 4 });
+      expect(error.data).not.toHaveProperty('reason');
+      expect(error.data).not.toHaveProperty('retryable');
+      expect(isUpstreamMalformed(error)).toBe(false);
+      expect(isUpstreamUnreachable(error)).toBe(true);
+    },
+  );
+
+  it('resends on a 429: four requests, rate-limited', async () => {
+    const { calls, error } = await publishAgainst({ status: 429 });
+    expect(calls).toHaveLength(4);
+    expect(getErrorCode(error)).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error.data).not.toHaveProperty('reason');
+  });
+
+  it.each([
+    ['a first answer', [{ status: 501 }], 1],
+    ['the answer after a 503', [{ status: 503 }, { status: 501 }], 2],
+    [
+      'an answer after a 503, with a `Retry-After`,',
+      [{ status: 503 }, { status: 501, retryAfter: '2' }],
+      2,
+    ],
+  ] as [string, Answer[], number][])(
+    'keeps a 501 as %s final, and `not_ntfy_endpoint`',
+    async (_label, answers, requests) => {
+      const { calls, error } = await publishAgainst(...answers);
+      expect(calls).toHaveLength(requests);
+      expect(getErrorCode(error)).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.message).toBe('ntfy.test returned HTTP 501.');
+      expect(error.data).toMatchObject({ reason: 'not_ntfy_endpoint', retryable: false });
+      expect(isUpstreamUnreachable(error)).toBe(false);
+    },
+  );
+
+  it('waits out a `Retry-After` on a 503 before each resend', async () => {
+    const { calls, elapsed, error } = await publishAgainst({ status: 503, retryAfter: '2' });
+    expect(calls).toHaveLength(4);
+    expect(elapsed).toBe(6_000);
+    expect(error.data).toMatchObject({ retryAfter: '2', retryAttempts: 4 });
     expect(isUpstreamUnreachable(error)).toBe(true);
+  });
+
+  it('fails at once on a 503 whose `Retry-After` the call cannot wait out, unreachable and naming the wait', async () => {
+    const { calls, elapsed, error } = await publishAgainst({ status: 503, retryAfter: '120' });
+    expect(calls).toHaveLength(1);
+    expect(elapsed).toBe(0);
+    expect(error.data).toMatchObject({ status: 503, retryAfter: '120' });
+    expect(error.data).not.toHaveProperty('reason');
+    expect(isUpstreamMalformed(error)).toBe(false);
+    expect(isUpstreamUnreachable(error)).toBe(true);
+  });
+
+  it.each([
+    ['a 503', [{ status: 503 }, SENT], 2],
+    ["ntfy's own 503, then a 429", [{ status: 503, body: DRAINING }, { status: 429 }, SENT], 3],
+  ] as [string, Answer[], number][])(
+    'returns the reply a resend after %s gets',
+    async (_label, answers, requests) => {
+      const { calls, outcome } = await publishAgainst(...answers);
+      expect(calls).toHaveLength(requests);
+      expect(outcome).toEqual({ value: { envelope: JSON.parse(SENT.body as string) } });
+    },
+  );
+
+  describe('a 503 the call deadline ends stays unreachable', () => {
+    it('when the deadline cuts its body off', async () => {
+      // A per-attempt timeout past the 50 s call deadline, so the deadline is the clock that fires.
+      const { calls } = captureFetch((call) =>
+        stalledBody(call, DRAINING.slice(0, 20), { status: 503 }),
+      );
+      const { elapsed, outcome } = await runOnFakeClock(retrying(60_000).publish(PUBLISH_BODY));
+      expect(elapsed).toBe(CALL_DEADLINE_MS);
+      expect(calls).toHaveLength(1);
+      const { error } = outcome as { error: Failure };
+      expect(error.message).toBe('ntfy.test returned HTTP 503. (failed after 1 attempt)');
+      expect(error.data).not.toHaveProperty('reason');
+      expect(isUpstreamUnreachable(error)).toBe(true);
+    });
+
+    it('when the deadline expires during the backoff after it', async () => {
+      // Answered at 20 s with a 30 s wait, so the wait ends on the deadline, which fires first.
+      const unavailable = inTurn({ status: 503, body: DRAINING, retryAfter: '30' });
+      const { calls } = captureFetch(
+        () => new Promise<Response>((resolve) => setTimeout(() => resolve(unavailable()), 20_000)),
+      );
+      const { elapsed, outcome } = await runOnFakeClock(retrying(25_000).publish(PUBLISH_BODY));
+      expect(elapsed).toBe(CALL_DEADLINE_MS);
+      expect(calls).toHaveLength(1);
+      const { error } = outcome as { error: Failure };
+      expect(getErrorCode(error)).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.message).toBe(
+        'ntfy returned HTTP 503: service unavailable: this node is shutting down, please reconnect (failed after 1 attempt)',
+      );
+      expect(error.data).toMatchObject({ status: 503, retryAfter: '30', retryAttempts: 1 });
+      expect(error.data).not.toHaveProperty('reason');
+      expect(isUpstreamUnreachable(error)).toBe(true);
+    });
+  });
+
+  describe.each([
+    ['clear', (svc: NtfyService) => svc.manage('alerts', 'seq_1', 'clear')],
+    ['delete', (svc: NtfyService) => svc.manage('alerts', 'seq_1', 'delete')],
+    ['poll', (svc: NtfyService) => svc.fetch({ topic: 'alerts' })],
+  ] as const)('a %s keeps every retry', (_operation, call) => {
+    it.each([
+      ["ntfy's 500 `50001`", [{ status: 500, body: INTERNAL_ERROR }], 500],
+      ['a 500 from a gateway', [{ status: 500 }], 500],
+      ['a 502', [{ status: 502 }], 502],
+      ['a 503', [{ status: 503 }], 503],
+      ['a 504', [{ status: 504 }], 504],
+      [
+        'a 503, a 502, a 504, then a 500',
+        [{ status: 503 }, { status: 502 }, { status: 504 }, { status: 500 }],
+        500,
+      ],
+    ] as [string, Answer[], number][])(
+      'on %s: four requests, unreachable',
+      async (_label, answers, lastStatus) => {
+        const { calls } = captureFetch(inTurn(...answers));
+        const { outcome } = await runOnFakeClock(call(retrying()));
+        expect(calls).toHaveLength(4);
+        const { error } = outcome as { error: Failure };
+        expect(error.message).toMatch(/\(failed after 4 attempts\)$/);
+        expect(error.data).toMatchObject({ status: lastStatus, retryAttempts: 4 });
+        expect(error.data).not.toHaveProperty('reason');
+        expect(isUpstreamUnreachable(error)).toBe(true);
+      },
+    );
+
+    it('but a 501, whose `Retry-After` after a retried 503 makes it no outage', async () => {
+      const { calls } = captureFetch(inTurn({ status: 503 }, { status: 501, retryAfter: '2' }));
+      const { outcome } = await runOnFakeClock(call(retrying()));
+      expect(calls).toHaveLength(2);
+      const { error } = outcome as { error: Failure };
+      expect(error.message).toBe('ntfy.test returned HTTP 501.');
+      expect(error.data).toMatchObject({ reason: 'not_ntfy_endpoint', retryable: false });
+      expect(isUpstreamUnreachable(error)).toBe(false);
+    });
+  });
+});
+
+/**
+ * The classifiers read ntfy's rejections from its envelope alone, and an
+ * exhausted ladder from its `(failed after N attempts)` suffix. No failure the
+ * service words itself, and no 5xx it labels, may match either.
+ */
+describe('NtfyService failures are never read as an ntfy rejection', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const service = (blockPrivateHosts = false) =>
+    new NtfyService({
+      ...makeConfig([{ baseUrl: 'https://ntfy.test' }], blockPrivateHosts),
+      requestTimeoutMs: 20,
+      maxRetries: 3,
+    });
+  const answered = (status: number, body: string) => () => new Response(body, { status });
+  const rejected =
+    ([, make]: Rejection) =>
+    (call: CapturedCall): Response => {
+      throw make(call.url);
+    };
+  const publish = (svc: NtfyService) => svc.publish(PUBLISH_BODY);
+  const clear = (svc: NtfyService) => svc.manage('alerts', 'seq_1', 'clear');
+  const guarded = (svc: NtfyService) => svc.publish(PUBLISH_BODY, { baseUrl: 'https://1.1.1.1' });
+
+  it.each([
+    ['a publish reset before any answer', publish, rejected(MAYBE_SENT[0] as Rejection)],
+    ['a publish that timed out', publish, abortAwareResponder],
+    ['an empty publish reply', publish, answered(200, '')],
+    ['a publish reply that is a page', publish, answered(200, EXAMPLE_PAGE)],
+    [
+      'a publish reply that is not an ntfy message',
+      publish,
+      answered(200, '{"error":"too large"}'),
+    ],
+    [
+      'a clear reply that names no `sequence_id`',
+      clear,
+      answered(200, '{"id":"m1","time":1,"event":"message_clear","topic":"alerts"}'),
+    ],
+    ['a refused redirect', guarded, rejected(['', bunRejection('', 'UnexpectedRedirect'), ''])],
+    ["a gateway's 502 to a publish", publish, answered(502, EXAMPLE_PAGE)],
+    ["ntfy's own 500 to a publish", publish, answered(500, INTERNAL_ERROR)],
+    [
+      "ntfy's own 507 to a publish",
+      publish,
+      answered(
+        507,
+        '{"code":50701,"http":507,"error":"cannot publish to UnifiedPush topic without previously active subscriber"}',
+      ),
+    ],
+  ] as const)('%s', async (_label, call, responder) => {
+    const { calls } = captureFetch(responder as (call: CapturedCall) => Response);
+    const err = await call(service(true)).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(McpError);
+    expect(calls).toHaveLength(1);
+    expect({
+      anonymousSender: isAnonymousSenderRejection(err),
+      auth: isAuthRejection(err),
+      fileStore: isFileStoreFailure(err),
+      invalidParams: classifyInvalidParams(err),
+      invalidSince: isInvalidSinceRejection(err),
+      notNtfy: isNotNtfyEndpoint(err),
+      oversized: oversizedPublishField(err),
+      rateLimited: isRateLimitedCode(getErrorCode(err)),
+      unreachable: isUpstreamUnreachable(err),
+    }).toEqual({
+      anonymousSender: false,
+      auth: false,
+      fileStore: false,
+      invalidParams: undefined,
+      invalidSince: false,
+      notNtfy: false,
+      oversized: undefined,
+      rateLimited: false,
+      unreachable: false,
+    });
   });
 });
 
@@ -2867,7 +3400,8 @@ describe('NtfyService retry exhaustion', () => {
     const { calls } = captureFetch(
       () => new Response('bad gateway', { status: 502, headers: { 'content-type': 'text/plain' } }),
     );
-    const err = (await svc.publish(PUBLISH_BODY).catch((e: unknown) => e)) as Error;
+    // A poll: a publish is resent only on a 503 (see #71 above).
+    const err = (await svc.fetch({ topic: 'alerts' }).catch((e: unknown) => e)) as Error;
     expect(calls).toHaveLength(3);
     expect(getErrorCode(err)).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(err.message).toMatch(/\(failed after 3 attempts\)/);
@@ -3484,6 +4018,16 @@ describe('NtfyService.waitForMessage (#61)', () => {
       );
       const waited = await svc().waitForMessage(WAIT_PARAMS, { holdMs: 30_000 });
       expect(waited).toEqual({ outcome: 'failed', cause, waitedMs: 0 });
+      expect(calls).toHaveLength(1);
+    });
+
+    it.each([500, 502, 503, 504])('on a %i, after one request', async (status) => {
+      const { calls } = captureFetch(() => new Response('', { status }));
+      await expect(svc().waitForMessage(WAIT_PARAMS, { holdMs: 30_000 })).resolves.toEqual({
+        outcome: 'failed',
+        cause: `ntfy.test returned HTTP ${status}`,
+        waitedMs: 0,
+      });
       expect(calls).toHaveLength(1);
     });
 

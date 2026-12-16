@@ -33,6 +33,7 @@ import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors
 import { getServerConfig } from '@/config/server-config.js';
 import { clampLimit, limitSchema } from '@/mcp-server/tools/utils/limit-clamp.js';
 import { literal, literalBlock } from '@/mcp-server/tools/utils/markdown-literal.js';
+import { present } from '@/mcp-server/tools/utils/present.js';
 import {
   BASE_URL_HINT,
   BASE_URL_PATTERN,
@@ -100,6 +101,15 @@ const GO_DURATION = /^[-+]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:ns|us|µs|μs|ms|s|m|h))
  */
 export function isDuration(since: string): boolean {
   return !MESSAGE_ID.test(since) && GO_DURATION.test(since);
+}
+
+/**
+ * Whether ntfy opens the window ahead of its own clock: it reads a duration as
+ * now minus that duration, so a negative one is a time still to come. No unit
+ * holds a digit, so any 1–9 makes the duration nonzero; `-0s` is now.
+ */
+function isAheadOfNow(since: string): boolean {
+  return since.startsWith('-') && isDuration(since) && /[1-9]/.test(since);
 }
 
 /**
@@ -254,7 +264,7 @@ const InputSchema = z.object({
     .string()
     .default(DEFAULT_SINCE)
     .describe(
-      "Lower bound of the window. Default `10m`, tighter than ntfy's default to keep the common 'did my recent notification land?' lookup cheap. Accepts a duration in seconds, minutes, or hours (`30s`, `10m`, `2h`, `24h`), a Unix timestamp in seconds (`1794577386`; a millisecond value is rejected, and a bare `10` means 1970, not ten minutes), the keywords `all` (every cached message — up to ~12h on ntfy.sh) or `latest` (most recent only), or a message ID, which returns the messages after that one and any published earlier in the same second (ntfy keeps time in whole seconds) — an ID ntfy no longer holds returns the whole cache rather than an error, and one published so recently that ntfy has not stored it yet can return older messages, up to the whole cache. To page through a window larger than one call returns, use `cursor`, not `since`; keep `since` the same on every page, even a duration — the cursor holds the window where the walk began.",
+      "Lower bound of the window. Default `10m`, tighter than ntfy's default to keep the common 'did my recent notification land?' lookup cheap. Accepts a duration in seconds, minutes, or hours (`30s`, `10m`, `2h`, `24h`; a negative `-10m` is ten minutes from now, a window of only the delayed messages due after that, which need `scheduled: true`), a Unix timestamp in seconds (`1794577386`; a millisecond value is rejected, and a bare `10` means 1970, not ten minutes), the keywords `all` (every cached message — up to ~12h on ntfy.sh) or `latest` (most recent only), or a message ID, which returns the messages after that one and any published earlier in the same second (ntfy keeps time in whole seconds) — an ID ntfy no longer holds returns the whole cache rather than an error, and one published so recently that ntfy has not stored it yet can return older messages, up to the whole cache. To page through a window larger than one call returns, use `cursor`, not `since`; keep `since` the same on every page, even a duration — the cursor holds the window where the walk began.",
     ),
   scheduled: z
     .boolean()
@@ -507,7 +517,7 @@ export const ntfyFetchMessages = tool(TOOL_NAME, {
       .string()
       .optional()
       .describe(
-        'Guidance when the result is empty or truncated, here or by ntfy, or when the call waited — echoes the criteria and suggests how to broaden, paginate, or keep waiting.',
+        'Guidance when the result is empty or truncated, here or by ntfy, when the call waited, or when ntfy may not read `since` as meant: a number below 1000000000 as Unix seconds, 12 digits as a message ID, a negative duration as a time from now. Echoes the criteria and suggests how to broaden, paginate, or keep waiting.',
       ),
   },
 
@@ -593,8 +603,10 @@ export const ntfyFetchMessages = tool(TOOL_NAME, {
      * no value at all. Resolve that here, before it reaches the query, the echo,
      * or the body-cap decision: a blank `since` would otherwise widen the window
      * to ntfy's `all`, and a blank `id` would lift the cap on an unfiltered list.
+     * `present()` runs on the trimmed value, the one that is sent: `trim()` alone
+     * leaves U+0085, which ntfy reads as blank.
      */
-    const requestedSince = input.since.trim() || DEFAULT_SINCE;
+    const requestedSince = present(input.since.trim()) ?? DEFAULT_SINCE;
     /**
      * How ntfy reads the caller's own `since` — a message ID first, twelve
      * digits included, then Unix seconds — never the window start a cursor
@@ -617,15 +629,15 @@ export const ntfyFetchMessages = tool(TOOL_NAME, {
         },
       );
     }
-    const tags = input.tags?.map((t) => t.trim()).filter((t) => t.length > 0);
+    const tags = input.tags?.map((t) => t.trim()).filter((t) => present(t) !== undefined);
     const filters: FilterEcho = {
       priority: input.priority?.length ? input.priority : undefined,
       tags: tags?.length ? tags : undefined,
-      id: input.id?.trim() || undefined,
-      title: input.title?.trim() || undefined,
-      message: input.message?.trim() || undefined,
+      id: present(input.id?.trim()),
+      title: present(input.title?.trim()),
+      message: present(input.message?.trim()),
     };
-    const rawCursor = input.cursor?.trim() || undefined;
+    const rawCursor = present(input.cursor?.trim());
     const cursor = rawCursor === undefined ? undefined : parseCursor(rawCursor);
     /**
      * ntfy measures a duration from its own "now" on every call, so the window's
@@ -637,6 +649,8 @@ export const ntfyFetchMessages = tool(TOOL_NAME, {
     const moving = isDuration(requestedSince);
     const pinned = moving ? cursor?.start : undefined;
     const since = pinned === undefined ? requestedSince : String(pinned);
+    // Read off the value sent: a cursor page polls from its pinned start, not from the duration.
+    const aheadOfNow = isAheadOfNow(since);
     /** The poll's query; a wait's stream reuses it whole, so both read one window. */
     const query: NtfyFetchParams = {
       topic,
@@ -816,7 +830,7 @@ export const ntfyFetchMessages = tool(TOOL_NAME, {
     // `notice` is last-wins, so every condition contributes a sentence here and
     // the joined text is set once.
     const notices: string[] = [];
-    // How ntfy read a numeric `since` leads, since it explains the window the rest describes.
+    // How ntfy read a numeric or negative `since` leads, since it explains the window the rest describes.
     if (digitMessageId) {
       notices.push(
         `ntfy reads the 12-digit \`since\` ${literal(requestedSince)} as a message ID, not a Unix timestamp; an ID it does not hold returns the whole cache.`,
@@ -826,30 +840,47 @@ export const ntfyFetchMessages = tool(TOOL_NAME, {
       notices.push(
         `ntfy reads \`since\` ${literal(requestedSince)} as Unix seconds, ${unixInstant(sinceSeconds) ?? 'a time before 1970'}, not as a duration; for a duration, add a unit, such as \`10m\`.`,
       );
+    } else if (aheadOfNow) {
+      const ahead = since.slice(1);
+      notices.push(
+        `ntfy reads \`since\` ${literal(since)} as ${ahead} from now, so the window holds no message published before this call, only delayed ones due after that time, which need \`scheduled: true\`; for the last ${ahead}, use ${literal(ahead)}.`,
+      );
     }
     // Under ntfy's replay cap the count is of what ntfy sent, not of every match.
     const found = upstreamTruncated
       ? `ntfy returned ${totalCount} messages`
       : `${totalCount} messages matched`;
     if (page.length === 0) {
-      // `all` is already the widest window, so there is nothing wider to suggest.
-      const advice =
-        since === 'all'
-          ? `That window is everything ntfy still caches, so ${hasFilters ? 'drop filters or ' : ''}verify the topic name.`
-          : `Try a wider \`since\` window${hasFilters ? ', drop filters,' : ''} or verify the topic name.`;
-      const queued = input.scheduled
-        ? ''
-        : ' A delayed message ntfy has not delivered yet is returned only with `scheduled: true`.';
-      // A wait that ran its course covered the seconds a just-published message can take to show.
-      const recent =
-        waited?.outcome === 'timedOut'
-          ? `None arrived during the ${waitedSeconds}-second wait; call again with the same arguments to keep waiting.`
-          : 'A message published in the last few seconds may not be returned yet, so retry shortly before concluding it is missing.';
       notices.push(
         `No messages on topic ${literal(topic)} (since ${literal(since)})${
           hasFilters ? ` with filters ${filterSummary(filters)}` : ''
-        }. ${advice}${queued} ${recent}`,
+        }.`,
       );
+      // No published message enters a window ahead of now, so neither the advice nor a retry
+      // below would find one; the sentence that leads the notice says what would.
+      if (!aheadOfNow) {
+        // `all` is already the widest window, so there is nothing wider to suggest.
+        notices.push(
+          since === 'all'
+            ? `That window is everything ntfy still caches, so ${hasFilters ? 'drop filters or ' : ''}verify the topic name.`
+            : `Try a wider \`since\` window${hasFilters ? ', drop filters,' : ''} or verify the topic name.`,
+        );
+        if (!input.scheduled) {
+          notices.push(
+            'A delayed message ntfy has not delivered yet is returned only with `scheduled: true`.',
+          );
+        }
+      }
+      if (waited?.outcome === 'timedOut') {
+        // A wait that ran its course covered the seconds a just-published message can take to show.
+        notices.push(
+          `None arrived during the ${waitedSeconds}-second wait; call again with the same arguments to keep waiting.`,
+        );
+      } else if (!aheadOfNow) {
+        notices.push(
+          'A message published in the last few seconds may not be returned yet, so retry shortly before concluding it is missing.',
+        );
+      }
     } else if (nextCursor !== undefined) {
       const continuation = `call again with \`cursor\` set to ${literal(nextCursor)} and the same \`topic\`, \`since\`, and filters`;
       // A pinned page's window starts where the walk began, which a fresh call
@@ -884,15 +915,17 @@ export const ntfyFetchMessages = tool(TOOL_NAME, {
         );
       }
     } else {
-      // A timed-out wait already spoke, in the empty-result sentence above.
+      // A timed-out wait already spoke, among the empty-result sentences above.
       if (waited.outcome === 'arrived') {
         notices.push(
           `Arrived after ${waitedSeconds} s of waiting. To wait for the next message, call again with \`since\` set to this message's \`id\`; a row that shares its \`time\` may have been published before it.`,
         );
       } else if (waited.outcome === 'failed') {
         notices.push(
-          `${waited.waitedMs === 0 ? 'The wait could not start' : `The wait ended after ${waitedSeconds} s`}: ${literal(waited.cause)}. Poll again later instead of waiting.`,
+          `${waited.waitedMs === 0 ? 'The wait could not start' : `The wait ended after ${waitedSeconds} s`}: ${literal(waited.cause)}.`,
         );
+        // Under a window ahead of now only a wait returns a published message; a poll never does.
+        if (!aheadOfNow) notices.push('Poll again later instead of waiting.');
       } else if (waited.outcome === 'busy') {
         notices.push(
           `This server already has ${MAX_OPEN_WAITS} waits open, the most it runs at once, so this call returned without waiting.`,

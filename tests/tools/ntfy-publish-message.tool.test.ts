@@ -7,9 +7,11 @@
  * span or absent, base_url override and its scheme, credentials, and query or
  * fragment validation, the consent gate
  * across both round trips (which inputs prompt and which publish straight
- * through, the first round's `input_required` result, its prompt naming the
- * ntfy server and, with `delay`, the delay and timezone, and the consent record
- * it stores, every reply on the round that redeems that record, and every
+ * through, blank values among them, the first round's `input_required` result,
+ * its prompt naming the ntfy server and, with `delay`, the delay and timezone,
+ * the ASCII form of a non-ASCII host or domain, and the consent record
+ * it stores, the blank `http` URL and the encoded-word refused before any
+ * prompt, every reply on the round that redeems that record, and every
  * round that must ask again instead of publishing — replay, pre-answer,
  * fabricated or malformed id, a record minted for other content — another
  * `timezone` included — target, tool, or caller), and the full contract error mapping
@@ -1127,15 +1129,15 @@ describe('ntfyPublishMessage handler', () => {
       },
     );
 
-    it("keeps a 500 without ntfy's envelope on `upstream_unreachable`", async () => {
+    it("fails a 500 without ntfy's envelope as `upstream_malformed` after one request (#71)", async () => {
       const upstream = answer(
         () => new Response('boom', { status: 500, headers: { 'content-type': 'text/plain' } }),
-        0,
       );
-      const { error } = await failed({ filename: 'probe.txt' });
+      const { error, text } = await failed({ filename: 'probe.txt' });
       expect(upstream).toHaveBeenCalledTimes(1);
       expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-      expect(error.data.reason).toBe('upstream_unreachable');
+      expect(error.data).toMatchObject({ reason: 'upstream_malformed', retryable: false });
+      expect(text).toContain('reason upstream_malformed · not retryable');
     });
 
     it('keeps the malformed-URL hint on 40013, without the `filename` advice', async () => {
@@ -2029,6 +2031,105 @@ describe('ntfyPublishMessage handler', () => {
     });
   });
 
+  /**
+   * A publish answered with a 5xx (#71). Only the network is stubbed, so the
+   * service's retry boundary runs at `NTFY_MAX_RETRIES` 3: a 503 says the publish
+   * was not handled and keeps its retries, and any other can follow a delivery
+   * and is sent once. The full table of statuses is the service's.
+   */
+  describe('a publish answered with a 5xx (#71)', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    function answerAlways(respond: () => Response) {
+      initNtfyService({
+        servers: [{ baseUrl: 'https://ntfy.test' }],
+        requestTimeoutMs: 1000,
+        maxRetries: 3,
+      } as never);
+      return stubNtfyHttp(respond);
+    }
+
+    const page = (status: number, statusText: string) => () =>
+      new Response(`<html><h1>${status}</h1></html>`, {
+        status,
+        statusText,
+        headers: { 'content-type': 'text/html' },
+      });
+
+    /** Both surfaces of the failure: the structured error and `content[]` as a parse reads it. */
+    function surfaces(result: Awaited<ReturnType<typeof runToolContract>>) {
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: { code: number; message: string; data: Record<string, unknown> };
+      };
+      return { error, text: readCommonMark((result.content[0] as { text: string }).text) };
+    }
+
+    it.each([
+      ["a gateway's 502", page(502, 'Bad Gateway'), 'ntfy.test returned HTTP 502 Bad Gateway.'],
+      [
+        "a gateway's 504",
+        page(504, 'Gateway Timeout'),
+        'ntfy.test returned HTTP 504 Gateway Timeout.',
+      ],
+      [
+        "ntfy's own 500",
+        () =>
+          Response.json(
+            { code: 50001, http: 500, error: 'internal server error' },
+            { status: 500, statusText: 'Internal Server Error' },
+          ),
+        'ntfy returned HTTP 500 Internal Server Error: internal server error',
+      ],
+    ])(
+      'fails %s as `upstream_malformed` after one request, its recovery on both surfaces',
+      async (_label, respond, message) => {
+        const upstream = answerAlways(respond);
+        const { error, text } = surfaces(
+          await runToolContract(ntfyPublishMessage, { topic: 'alerts', message: 'x' }),
+        );
+        expect(upstream).toHaveBeenCalledTimes(1);
+        expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+        expect(error.message).toBe(message);
+        expect(error.data).toMatchObject({ reason: 'upstream_malformed', retryable: false });
+        const sentence =
+          'When ntfy itself answered HTTP 500, it may have delivered the message without storing it, so a fetch that does not show it proves nothing: resend only if a second notification is acceptable.';
+        expect((error.data.recovery as { hint: string }).hint).toContain(sentence);
+        expect(text).toContain(message);
+        expect(text).toContain(sentence);
+        expect(text).toContain('reason upstream_malformed · not retryable');
+      },
+    );
+
+    it('declares which answers are resent and which fail after one send', () => {
+      const entry = (reason: string) =>
+        ntfyPublishMessage.errors?.find((e) => e.reason === reason)?.when;
+      expect(entry('upstream_unreachable')).toContain('HTTP 408, 425, or 503');
+      expect(entry('upstream_unreachable')).not.toContain('5xx');
+      expect(entry('upstream_malformed')).toContain('any other 5xx than a 501, a 503,');
+      expect(entry('invalid_attachment')).toContain("ntfy's own HTTP 500 (`50001`)");
+    });
+
+    it('fails a 503 that outlasts the retries as `upstream_unreachable`, saying to wait and resend', async () => {
+      vi.useFakeTimers();
+      const upstream = answerAlways(page(503, 'Service Unavailable'));
+      const pending = runToolContract(ntfyPublishMessage, { topic: 'alerts', message: 'x' });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const { error, text } = surfaces(await pending);
+      expect(upstream).toHaveBeenCalledTimes(4);
+      expect(error.message).toBe(
+        'ntfy.test returned HTTP 503 Service Unavailable. (failed after 4 attempts)',
+      );
+      expect(error.data).toMatchObject({ reason: 'upstream_unreachable', retryable: true });
+      const advice =
+        'When it carries none and the message names HTTP 408, 425, or 503, the server or a proxy in front of it is answering but did not take the publish: wait a little, then resend.';
+      expect((error.data.recovery as { hint: string }).hint).toContain(advice);
+      expect(text).toContain(advice);
+    });
+  });
+
   it('fails a 503 whose Retry-After outlasts the call as `upstream_unreachable`, sent once, naming the wait (#42)', async () => {
     initNtfyService({
       servers: [{ baseUrl: 'https://ntfy.test' }],
@@ -2291,6 +2392,39 @@ describe('ntfyPublishMessage consent gate', () => {
         createMockContext({ errors: ntfyPublishMessage.errors }),
       ),
     );
+  }
+
+  /**
+   * A publish refused before anything is asked or sent: the handler throws it
+   * where asking would have surfaced as an input request, with no consent record
+   * stored, and the tool contract returns it on both surfaces with its hint.
+   * Returns the contract result for further checks.
+   */
+  async function expectRefusedBeforeAsking(
+    extra: Record<string, unknown>,
+    message: string,
+    hint: string,
+  ) {
+    const ctx = createMockContext({ errors: ntfyPublishMessage.errors });
+    const err = await Promise.resolve(ntfyPublishMessage.handler(inputWith(extra), ctx)).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toMatchObject({ code: JsonRpcErrorCode.ValidationError, message });
+    expect((await ctx.state.list('consent/')).items).toEqual([]);
+
+    const result = await runToolContract(ntfyPublishMessage, {
+      topic: 'alerts',
+      message: 'hi',
+      ...(extra as object),
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, message, data: { recovery: { hint } } },
+    });
+    const text = readCommonMark((result.content[0] as { text: string }).text);
+    expect(text).toContain(message);
+    expect(text).toContain(`Recovery: ${hint}`);
+    return result;
   }
 
   it.each([
@@ -2792,6 +2926,528 @@ describe('ntfyPublishMessage consent gate', () => {
         `- an Android broadcast button \`${'L'.repeat(200)}\` (first 200 of 250 characters) with intent \`${intent}\``,
         `- an HTTP \`POST\` button \`H\` targeting \`https://ntfy.example.com/reply\`, body \`${'b'.repeat(200)}\` (first 200 of 300 characters)`,
       ]);
+    });
+  });
+
+  /**
+   * #70: a destination written with a non-ASCII host or domain shows its ASCII
+   * form too. `promptUrl()` and `promptEmail()` hold the rule at their own seam;
+   * this is which lines use them. `у` is Cyrillic, U+0443.
+   */
+  describe('the ASCII form of a non-ASCII host, per line (#70)', () => {
+    const LOOKALIKE = {
+      email: 'ops@ntf\u0443.sh',
+      call: '+1555\u0443',
+      actions: [
+        { action: 'http', label: 'Run', url: 'https://ntf\u0443.sh/hook' },
+        { action: 'broadcast', label: 'Macro', intent: 'https://ntf\u0443.sh/' },
+      ],
+      base_url: 'https://ntf\u0443.sh',
+    };
+    const EFFECTS = [
+      '- an email forward to `ops@ntf\u0443.sh` (domain `xn--ntf-ffd.sh`)',
+      '- a voice call to `+1555\u0443`',
+      '- an HTTP `POST` button `Run` targeting `https://ntf\u0443.sh/hook` (host `xn--ntf-ffd.sh`)',
+      '- an Android broadcast button `Macro` with intent `https://ntf\u0443.sh/`',
+    ];
+
+    it.each([
+      [
+        'without a delay',
+        {},
+        'Publish to ntfy topic `alerts` at `https://ntf\u0443.sh` (host `xn--ntf-ffd.sh`) with:',
+      ],
+      [
+        'before the schedule of a delayed publish',
+        { delay: '3d' },
+        'Publish to ntfy topic `alerts` at `https://ntf\u0443.sh` (host `xn--ntf-ffd.sh`), scheduled with delay `3d`, with:',
+      ],
+    ])(
+      'shows it for the server, an email, and an http URL, %s, and never for a call or an intent',
+      async (_label, extra, firstLine) => {
+        fakeUpstream();
+        const { message } = confirmRequest(await firstRound({ ...LOOKALIKE, ...extra }));
+        expect(message.split('\n')).toEqual([firstLine, ...EFFECTS]);
+      },
+    );
+  });
+
+  /**
+   * #74: the prompt is built from the body that is sent, so a value ntfy reads
+   * as unset names no side effect, and a value ntfy acts on always names one.
+   * `present()` holds the full blank set at its own seam.
+   */
+  describe('blank values (#74)', () => {
+    const publishCtx = () => createMockContext({ errors: ntfyPublishMessage.errors });
+    const ACK = { action: 'http', label: 'Ack', url: 'https://example.com/ok' } as const;
+    const RUN = { action: 'broadcast', label: 'Run' } as const;
+
+    it.each(
+      ['email', 'call', 'icon'].flatMap((field) =>
+        ['', '   ', '\t', '\u00A0', '\u0085'].map((blank) => [field, blank] as const),
+      ),
+    )('publishes a blank `%s` of %j without the field, asking nothing', async (field, blank) => {
+      const upstream = fakeUpstream();
+      const ctx = publishCtx();
+
+      await ntfyPublishMessage.handler(inputWith({ [field]: blank }), ctx);
+
+      expect((await ctx.state.list('consent/')).items).toEqual([]);
+      expect(upstream).toHaveBeenCalledOnce();
+      expect(sentBody(upstream)).toEqual({ topic: 'alerts', message: 'hi' });
+    });
+
+    const everyUngatedField = (value: string) => ({
+      tags: [value],
+      click: value,
+      attach: value,
+      icon: value,
+      filename: value,
+      delay: value,
+      timezone: value,
+    });
+
+    it.each([
+      ['drops U+0085, which ntfy trims,', '\u0085', {}],
+      ['sends U+FEFF, which ntfy keeps,', '\uFEFF', everyUngatedField('\uFEFF')],
+    ])('%s in every other optional field', async (_label, value, sent) => {
+      const upstream = fakeUpstream();
+
+      await ntfyPublishMessage.handler(inputWith(everyUngatedField(value)), publishCtx());
+
+      expect(sentBody(upstream)).toEqual({ topic: 'alerts', message: 'hi', ...sent });
+    });
+
+    it.each([
+      [
+        'a padded address',
+        { email: ' ops@example.com ' },
+        'an email forward to',
+        ' ops@example.com ',
+      ],
+      ['`yes`', { email: 'yes' }, 'an email forward to', 'yes'],
+      ['an invalid address', { email: 'nobody' }, 'an email forward to', 'nobody'],
+      ['U+FEFF as the address', { email: '\uFEFF' }, 'an email forward to', '\\u{FEFF}'],
+      ['U+200B as the address', { email: '\u200B' }, 'an email forward to', '\\u{200B}'],
+      ['a padded number', { call: ' +15551234567\t' }, 'a voice call to', ' +15551234567\\t'],
+      ['`yes` as the number', { call: 'yes' }, 'a voice call to', 'yes'],
+      ['U+FEFF as the number', { call: '\uFEFF' }, 'a voice call to', '\\u{FEFF}'],
+      ['U+200B as the number', { call: '\u200B' }, 'a voice call to', '\\u{200B}'],
+    ])('asks about %s, and sends it as given', async (_label, extra, effect, shown) => {
+      const upstream = fakeUpstream();
+
+      const { message } = confirmRequest(await firstRound(extra));
+      expect(readCommonMark(message)).toContain(`${effect} ⟨code_inline:${shown}⟩`);
+
+      await ntfyPublishMessage.handler(inputWith(extra), await approvedCtx(inputWith(extra)));
+      expect(sentBody(upstream)).toEqual({ topic: 'alerts', message: 'hi', ...extra });
+    });
+
+    it.each(['', '   ', '\u0085'])(
+      'leaves a `method` and an `intent` of %j out, and names the defaults they leave',
+      async (blank) => {
+        const upstream = fakeUpstream();
+        const input = inputWith({
+          actions: [
+            { ...ACK, method: blank },
+            { ...RUN, intent: blank },
+          ],
+        });
+
+        const { asked, record } = await askFirst(input);
+        expect(confirmRequest(asked).message.split('\n').slice(1)).toEqual([
+          '- an HTTP `POST` button `Ack` targeting `https://example.com/ok`',
+          '- an Android broadcast button `Run` with the default intent',
+        ]);
+
+        await ntfyPublishMessage.handler(input, await roundTwoCtx(asked.requestState, record));
+        expect(sentBody(upstream).actions).toEqual([ACK, RUN]);
+      },
+    );
+
+    it('shows and sends a whitespace-only `body` as given', async () => {
+      const upstream = fakeUpstream();
+      const input = inputWith({ actions: [{ ...ACK, body: '   ' }] });
+
+      const { asked, record } = await askFirst(input);
+      expect(readCommonMark(confirmRequest(asked).message)).toContain('body ⟨code_inline:   ⟩');
+
+      await ntfyPublishMessage.handler(input, await roundTwoCtx(asked.requestState, record));
+      expect(sentBody(upstream).actions).toEqual([{ ...ACK, body: '   ' }]);
+    });
+
+    it('sends whitespace in a `view` or `copy` button as given, asking nothing', async () => {
+      const upstream = fakeUpstream();
+      const actions = [
+        { action: 'view', label: ' ', url: ' ' },
+        { action: 'copy', label: ' ', value: ' ' },
+      ];
+
+      await ntfyPublishMessage.handler(inputWith({ actions }), publishCtx());
+
+      expect(sentBody(upstream).actions).toEqual(actions);
+    });
+
+    it.each(['', '   ', '\t', '\u00A0', '\u0085'])(
+      'refuses an `http` button whose `url` is %j, on both surfaces, before asking or sending',
+      async (url) => {
+        const upstream = fakeUpstream();
+        const actions = [
+          { action: 'view', label: 'Open', url: 'https://example.com' },
+          { ...ACK, url },
+        ];
+
+        await expectRefusedBeforeAsking(
+          { actions },
+          'actions[1].url is blank; an http button needs the absolute URL its request goes to.',
+          'Set that `url` to the absolute URL the button should call (`https://host/path`), or drop the button, then resend.',
+        );
+        expect(upstream).not.toHaveBeenCalled();
+      },
+    );
+
+    it('asks about an `http` `url` ntfy would not read as blank', async () => {
+      fakeUpstream();
+      const { message } = confirmRequest(
+        await firstRound({ actions: [{ ...ACK, url: '\uFEFF' }] }),
+      );
+      expect(message).toContain('targeting `\\u{FEFF}`');
+    });
+
+    it('advertises no length or pattern on the fields that may be blank', () => {
+      type Nodes = Record<string, unknown>;
+      const { properties } = z.toJSONSchema(ntfyPublishMessage.input, {
+        io: 'input',
+      }) as unknown as {
+        properties: Nodes & { actions: { items: { oneOf: { properties: Nodes }[] } } };
+      };
+      const [, broadcast, http] = properties.actions.items.oneOf.map((b) => b.properties);
+      const bare = { type: 'string', description: expect.any(String) };
+      for (const node of [
+        properties.email,
+        properties.call,
+        properties.icon,
+        broadcast?.intent,
+        http?.url,
+        http?.method,
+      ]) {
+        expect(node).toEqual(bare);
+      }
+    });
+
+    it.each([
+      ['no blank value', { actions: [ACK, RUN] }],
+      [
+        'blank values beside the same request',
+        {
+          email: '  ',
+          call: '',
+          icon: '\t',
+          delay: '\u0085',
+          actions: [
+            { ...ACK, method: ' ' },
+            { ...RUN, intent: '' },
+          ],
+        },
+      ],
+    ])('stores one record for a publish with %s', async (_label, extra) => {
+      fakeUpstream();
+      const { record } = await askFirst(inputWith(extra));
+      // SHA-256, computed outside the gate, of
+      // `{"body":{"actions":[{"action":"http","label":"Ack","url":"https://example.com/ok"},{"action":"broadcast","label":"Run"}],"message":"hi","topic":"alerts"},"url":"https://ntfy.test/"}`.
+      expect(record).toEqual({
+        operation: 'ntfy_publish_message',
+        clientId: '',
+        subject: '',
+        target: 'https://ntfy.test/alerts',
+        contentHash: 'e170d9e1c43b4fcd0ff8789f873c0b9a2bd512f6992b4af0b446e46844f00006',
+      });
+    });
+  });
+
+  /**
+   * ntfy copies a JSON publish into headers and decodes RFC 2047 encoded-words
+   * in each, so a value holding one reaches it as other text than the prompt
+   * showed. One in a value ntfy acts on is refused before the prompt; text ntfy
+   * leaves alone goes out as given. Go releases differ in how they go on after a
+   * word that does not decode, and an ntfy build can carry either, so a value
+   * either one decodes is refused.
+   */
+  describe('an encoded-word in a value ntfy acts on', () => {
+    const WORD = '=?utf-8?q?Open?=';
+    const VIEW = { action: 'view', label: 'View', url: 'https://example.com' } as const;
+    const COPY = { action: 'copy', label: 'Copy', value: 'token' } as const;
+    const HTTP = { action: 'http', label: 'Ack', url: 'https://example.com/ok' } as const;
+    const CAST = { action: 'broadcast', label: 'Run' } as const;
+    const HINT =
+      'Send the text itself: the publish goes out as JSON, which carries any character, so nothing needs encoding. `email`, `call`, `delay`, `timezone`, and `actions` cannot hold a word ntfy decodes: `=?utf-8?q?…?=` or `=?utf-8?b?…?=`, or either in `iso-8859-1` or `us-ascii`.';
+
+    it.each([
+      ['email', 'an email', { email: WORD }],
+      ['call', 'a call', { call: WORD }],
+      ['delay', 'a delay', { delay: WORD }],
+      ['timezone', 'a timezone', { delay: '3d', timezone: WORD }],
+      ['actions[0].label', 'a view label', { actions: [{ ...VIEW, label: WORD }] }],
+      ['actions[0].url', 'a view URL', { actions: [{ ...VIEW, url: WORD }] }],
+      ['actions[1].label', 'a copy label', { actions: [VIEW, { ...COPY, label: WORD }] }],
+      ['actions[1].value', 'a copy value', { actions: [VIEW, { ...COPY, value: WORD }] }],
+      ['actions[2].label', 'an http label', { actions: [VIEW, COPY, { ...HTTP, label: WORD }] }],
+      ['actions[0].url', 'an http URL', { actions: [{ ...HTTP, url: WORD }] }],
+      ['actions[0].method', 'an http method', { actions: [{ ...HTTP, method: WORD }] }],
+      ['actions[0].body', 'an http body', { actions: [{ ...HTTP, body: WORD }] }],
+      [
+        'actions[0].headers',
+        'a header name',
+        { actions: [{ ...HTTP, headers: { A: '1', [WORD]: '2' } }] },
+      ],
+      [
+        'actions[0].headers',
+        'a header value',
+        { actions: [{ ...HTTP, headers: { A: '1', B: WORD } }] },
+      ],
+      ['actions[0].label', 'a broadcast label', { actions: [{ ...CAST, label: WORD }] }],
+      ['actions[0].intent', 'an intent', { actions: [{ ...CAST, intent: WORD }] }],
+      [
+        'actions[0].extras',
+        'an extras key',
+        { actions: [{ ...CAST, extras: { a: '1', [WORD]: '2' } }] },
+      ],
+      [
+        'actions[0].extras',
+        'an extras value',
+        { actions: [{ ...CAST, extras: { a: '1', b: WORD } }] },
+      ],
+    ])(
+      'names %s for %s, never its value, on both surfaces, before asking or sending',
+      async (field, _label, extra) => {
+        const upstream = fakeUpstream();
+
+        const result = await expectRefusedBeforeAsking(
+          extra,
+          `${field} holds an RFC 2047 encoded-word, which ntfy decodes, so it would act on other text than was sent.`,
+          HINT,
+        );
+
+        expect(JSON.stringify(result)).not.toContain('Open');
+        expect(upstream).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '=?UTF-8?B?T3Blbg==?=',
+      '=?iso-8859-1?Q?Open?=',
+      '=?us-ascii?q?Open?=',
+      '=?utf-8?q??=',
+      '=?utf-8?q?=C3=BC_=c3=bc?=',
+      'before =?utf-8?q?Open?= after',
+      'one ntfy cannot read =?utf-8?b?*?= then =?utf-8?q?Open?=',
+      'a whole one, then a start =?utf-8?q?Open?= =?utf-8?q?Open',
+      '=?utf-8?q?line\u2028separator?=',
+      // Go before 1.25.11 and 1.26.4 decodes these; later ones read them as sent.
+      '=?utf-8?b?T3Bl =?utf-8?q?Open?=',
+      '=?utf-8?q?caf=ZZ =?utf-8?b?T3Blbg==?=',
+      '=?gb2312?q?é=?us-ascii?q?Open?=',
+      // Go 1.25.11, 1.26.4, and later decodes these; earlier ones read them as sent.
+      '=?utf-8?b?T3Blbg=?= =?utf-8?q?Open?=',
+      '=?utf-8?q?=?x?= =?utf-8?q?Open?=',
+      '=?utf-8?q?é =?gb2312?b?T3Bl?= =?utf-8?q?Open?=',
+      // Go replaces a lone surrogate with U+FFFD, which no text it decodes holds.
+      '=?gb2312?q?\ud83d?= =?utf-8?q?Open?=',
+    ])('refuses the form %j', async (label) => {
+      const upstream = fakeUpstream();
+      await expect(
+        Promise.resolve(
+          ntfyPublishMessage.handler(
+            inputWith({ actions: [{ ...VIEW, label }] }),
+            createMockContext({ errors: ntfyPublishMessage.errors }),
+          ),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringMatching(/^actions\[0\]\.label holds/),
+      });
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a query string', 'https://example.com/search?q=a&b=?c&d=e?f'],
+      ['`=?` alone', 'a =? b'],
+      ['`?=` alone', 'a ?= b'],
+      ['another encoding letter', '=?utf-8?x?Open?='],
+      ['an encoding longer than a letter', '=?utf-8?quoted?Open?='],
+      ['base64 text', 'PT91dGY/YmFzZTY0Pz0='],
+      ['a query string with a one-letter value', 'https://example.com/?next=?page?b?1'],
+      ['a charset ntfy does not read', '=?gb2312?B?xOO6ww==?='],
+      ['one of those beside a word ntfy reads', '=?utf-8?q?Open?= =?gb2312?B?xOO6ww==?='],
+      ['a word with no end', 'Re: =?utf-8?B?T3Blbg=='],
+      ['text that is not base64', '=?utf-8?b?not base64?='],
+      ['base64 without its padding', '=?utf-8?b?T3Blbg?='],
+      ['a q escape that is not hex', '=?utf-8?q?caf=ZZ?='],
+      ['a q text outside ASCII', '=?utf-8?q?café?='],
+      ['a start inside another start', '=?=?utf-8?q?Open?='],
+      ['two starts and one end, neither text decodable', '=?utf-8?b?T3Bl =?utf-8?q?caf=ZZ?='],
+      ['two starts, the second in a charset ntfy does not read', '=?utf-8?b?* =?gb2312?b?T3Bl?='],
+      ['starts with no end', '=?utf-8?b?T3Bl =?utf-8?q?Open'],
+      ['an encoding Go escapes in JSON', '=?q?&?= =?utf-8?q?Open?='],
+    ])('asks about and sends %s as given, in every string of a button', async (_label, value) => {
+      const upstream = fakeUpstream();
+      const actions = [
+        { ...HTTP, label: value, url: value, body: value, headers: { [value]: value } },
+        { ...CAST, label: value, intent: value, extras: { [value]: value } },
+        { ...COPY, label: value, value },
+      ];
+      const input = inputWith({ actions });
+
+      await ntfyPublishMessage.handler(input, await approvedCtx(input));
+
+      expect(upstream).toHaveBeenCalledOnce();
+      expect(sentBody(upstream).actions).toEqual(actions);
+    });
+
+    it.each([
+      [
+        'a view button',
+        'actions[0].label',
+        [{ ...VIEW, label: 'a =?utf-8?q?b', url: 'https://example.com/?=' }],
+      ],
+      [
+        'two buttons',
+        'actions[0].url',
+        [
+          { ...VIEW, url: 'https://example.com/=?utf-8?q?' },
+          { ...COPY, value: 'c?=' },
+        ],
+      ],
+      [
+        'header names in another order',
+        'actions[0].headers',
+        [{ ...HTTP, headers: { B: '?=', A: '=?utf-8?q?' } }],
+      ],
+      [
+        'a header named by a number',
+        'actions[0].headers',
+        [{ ...HTTP, headers: { '1': '?=', '!': '=?utf-8?q?' } }],
+      ],
+      [
+        'header names outside ASCII',
+        'actions[0].headers',
+        [{ ...HTTP, headers: { '?=😀': 'b', '?=！': '=?utf-8?q?' } }],
+      ],
+      [
+        'header names holding a lone surrogate',
+        'actions[0].headers',
+        [
+          {
+            ...HTTP,
+            headers: { '\ud83d': '=?gb2312?q?a?=', '\ud83e': 'b', '\uffff': WORD },
+          },
+        ],
+      ],
+      [
+        'a line separator',
+        'actions[0].label',
+        [{ ...VIEW, label: 'a =?utf-8?q?b\u2028', url: 'https://example.com/?=' }],
+      ],
+    ])('checks the buttons as one text: %s, naming %s', async (_label, field, actions) => {
+      const upstream = fakeUpstream();
+      await expectRefusedBeforeAsking(
+        { actions },
+        `${field} holds an RFC 2047 encoded-word, which ntfy decodes, so it would act on other text than was sent.`,
+        HINT,
+      );
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a view button', [{ ...VIEW, label: 'a ?=', url: 'https://example.com/=?utf-8?q?b' }]],
+      ['header names in order', [{ ...HTTP, headers: { B: '=?utf-8?q?', A: '?=' } }]],
+      ['a base64 text', [{ ...VIEW, label: '=?utf-8?b?T3Bl', url: 'bg==?=' }]],
+      ['a charset alone', [{ ...VIEW, label: '=?utf-8', url: 'https://example.com/?q?b?=' }]],
+    ])('sends buttons ntfy reads as one text without decoding: %s', async (_label, actions) => {
+      const upstream = fakeUpstream();
+      const input = inputWith({ actions });
+      const gated = actions.some(({ action }) => action === 'http');
+
+      await ntfyPublishMessage.handler(
+        input,
+        gated ? await approvedCtx(input) : createMockContext({ errors: ntfyPublishMessage.errors }),
+      );
+
+      expect(sentBody(upstream).actions).toEqual(actions);
+    });
+
+    /**
+     * Each value ends in a word ntfy decodes, so the call fails once the whole
+     * value is scanned, before anything is asked or sent. The least thread CPU
+     * time of three runs, doubling from 5k to 320k characters: a linear scan
+     * grows about 64×, one that searches for the same end again from every start
+     * about 4096×.
+     */
+    it.each([
+      ['unfinished words before one end', (n: number) => `${'=?utf-8?q?'.repeat(n / 10)}Open?=`],
+      [
+        'unfinished words holding text',
+        (n: number) => `${'=?utf-8?b?T3Bl '.repeat(n / 15)}${WORD}`,
+      ],
+      ['words that do not decode', (n: number) => `${'=?utf-8?b?a?='.repeat(n / 13)}${WORD}`],
+      ['one long text', (n: number) => `=?utf-8?q?${'a'.repeat(n)}é?=${WORD}`],
+    ])('scans %s in time linear in its length', { timeout: 0 }, async (_label, make) => {
+      const limitMs = 250;
+      const cpuMsPerCall = async (n: number, reps: number) => {
+        const input = inputWith({ email: make(n) });
+        let least = Number.POSITIVE_INFINITY;
+        for (let run = 0; run < 3; run++) {
+          const start = process.threadCpuUsage();
+          for (let i = 0; i < reps; i++) {
+            const ctx = createMockContext({ errors: ntfyPublishMessage.errors });
+            await expect(
+              Promise.resolve(ntfyPublishMessage.handler(input, ctx)),
+            ).rejects.toMatchObject({ message: expect.stringMatching(/^email holds/) });
+          }
+          const { user, system } = process.threadCpuUsage(start);
+          least = Math.min(least, (user + system) / 1000 / reps);
+          if (least > limitMs) break;
+        }
+        return least;
+      };
+      const small = 5_000;
+      for (let n = small * 2; n <= small * 64; n *= 2) {
+        expect(await cpuMsPerCall(n, Math.max(1, (16 * small) / n))).toBeLessThan(limitMs);
+      }
+      expect((await cpuMsPerCall(small * 64, 1)) / (await cpuMsPerCall(small, 16))).toBeLessThan(
+        256,
+      );
+    });
+
+    it('sends a `timezone` holding one when no `delay` makes ntfy read it', async () => {
+      const upstream = fakeUpstream();
+
+      await ntfyPublishMessage.handler(
+        inputWith({ timezone: WORD }),
+        createMockContext({ errors: ntfyPublishMessage.errors }),
+      );
+
+      expect(sentBody(upstream)).toEqual({ topic: 'alerts', message: 'hi', timezone: WORD });
+    });
+
+    it('sends one as given in the fields no prompt shows, asking nothing', async () => {
+      const upstream = fakeUpstream();
+      const extra = {
+        message: WORD,
+        title: WORD,
+        tags: [WORD],
+        click: WORD,
+        attach: WORD,
+        icon: WORD,
+        filename: WORD,
+      };
+
+      await ntfyPublishMessage.handler(
+        inputWith(extra),
+        createMockContext({ errors: ntfyPublishMessage.errors }),
+      );
+
+      expect(sentBody(upstream)).toEqual({ topic: 'alerts', ...extra });
     });
   });
 

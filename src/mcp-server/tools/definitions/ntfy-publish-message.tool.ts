@@ -5,7 +5,9 @@
  * the notification drawer (`email`, `call`, `broadcast` / `http` buttons) pass
  * through a user-confirmation gate: the first such call returns an input
  * request, and the publish only fires on the retried call whose approval
- * redeems the consent record that request stored for this exact publish.
+ * redeems the consent record that request stored for this exact publish. An
+ * `http` button with a blank URL, and a value ntfy would decode into other text
+ * before acting on it, fail before anything is asked or sent.
  * A publish reports the rate limits ntfy's reply carried as the `quota`
  * enrichment. `format()` renders every value ntfy echoes as a code span or fence, so it
  * reads as literal text; a body ntfy accepted as `text/markdown` is flagged
@@ -20,12 +22,16 @@ import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors
 
 import { getServerConfig, isEmojiTagsEnabled } from '@/config/server-config.js';
 import { confirmAction } from '@/mcp-server/tools/utils/confirm-action.js';
+import { encodedWordField } from '@/mcp-server/tools/utils/encoded-word.js';
 import {
   literal,
   literalBlock,
+  promptEmail,
   promptLiteral,
   promptTarget,
+  promptUrl,
 } from '@/mcp-server/tools/utils/markdown-literal.js';
+import { present } from '@/mcp-server/tools/utils/present.js';
 import { quotaEnrichment, renderQuota } from '@/mcp-server/tools/utils/quota-enrichment.js';
 import {
   BASE_URL_HINT,
@@ -87,7 +93,9 @@ const BroadcastActionSchema = z
     intent: z
       .string()
       .optional()
-      .describe('Android intent name (defaults server-side to `io.heckel.ntfy.USER_ACTION`).'),
+      .describe(
+        'Android intent name — defaults to `io.heckel.ntfy.USER_ACTION` when omitted or blank.',
+      ),
     extras: z
       .record(z.string(), z.string())
       .optional()
@@ -100,8 +108,10 @@ const HttpActionSchema = z
   .object({
     action: z.literal('http').describe('Discriminator — must be `http`.'),
     label: z.string().min(1).describe('Button label shown in the notification.'),
-    url: z.string().describe('Absolute URL the HTTP request is sent to.'),
-    method: z.string().optional().describe('HTTP method — defaults to POST when omitted.'),
+    url: z
+      .string()
+      .describe('Absolute URL the HTTP request is sent to. A publish with a blank one fails.'),
+    method: z.string().optional().describe('HTTP method — defaults to POST when omitted or blank.'),
     headers: z
       .record(z.string(), z.string())
       .optional()
@@ -206,7 +216,9 @@ const InputSchema = z.object({
   icon: z
     .string()
     .optional()
-    .describe('Absolute JPEG/PNG icon URL shown next to the message body. Cached for 24h.'),
+    .describe(
+      'Absolute JPEG/PNG icon URL shown next to the message body. Cached for 24h. Blank is treated as unset.',
+    ),
   filename: z
     .string()
     .optional()
@@ -242,13 +254,13 @@ const InputSchema = z.object({
     .string()
     .optional()
     .describe(
-      "Forward to email — an address (`phil@example.com`) or `'yes'` to use the authenticated user's primary verified address (the first verified one when none is marked primary).",
+      "Forward to email — an address (`phil@example.com`) or `'yes'` to use the authenticated user's primary verified address (the first verified one when none is marked primary). Blank is treated as unset.",
     ),
   call: z
     .string()
     .optional()
     .describe(
-      "Trigger a voice call — `+CCNNNNNNNNNN` or `'yes'` for the authenticated user's first verified number. Requires an authenticated ntfy account; ntfy.sh limits this to Pro plans.",
+      "Trigger a voice call — `+CCNNNNNNNNNN` or `'yes'` for the authenticated user's first verified number. Requires an authenticated ntfy account; ntfy.sh limits this to Pro plans. Blank is treated as unset.",
     ),
   sequence_id: z
     .string()
@@ -357,18 +369,18 @@ function priorityLabel(p?: number): string {
   }
 }
 
+type InputAction = NonNullable<Input['actions']>[number];
+
 /**
- * `value`, or `undefined` when it is blank (empty or whitespace-only) — what a
- * form client sends for a field it left untouched. `NtfyService.publish` reads
- * `filename` and `attach` by presence to tell a publish ntfy stores as a file,
- * so neither goes out blank; a blank `timezone` or `delay` stays unsent the
- * same way, and ntfy delivers a publish without `delay` at once. ntfy reads a
- * blank `click` or tag as unset, except a whitespace-only tag between others,
- * which it stores as an empty tag; neither goes out, so what is sent is what
- * ntfy stores.
+ * `action` as the request carries it: a blank `method` or `intent` is left out,
+ * so the button falls back to the `POST` or the default intent its prompt line
+ * names. ntfy trims no action field, so it would deliver the whitespace; every
+ * other field goes out as given.
  */
-function present(value: string | undefined): string | undefined {
-  return value?.trim() ? value : undefined;
+function outboundAction(action: InputAction): InputAction {
+  if (action.action === 'http') return { ...action, method: present(action.method) };
+  if (action.action === 'broadcast') return { ...action, intent: present(action.intent) };
+  return action;
 }
 
 /** How many header names or broadcast extras a prompt line lists before counting the rest. */
@@ -385,27 +397,33 @@ function promptList<T>(items: readonly T[], render: (item: T) => string): string
  * Describe the parts of a publish that escape the notification drawer, one
  * phrase per prompt line: an email forward, a voice call, or a button that
  * sends an Android broadcast or fires an HTTP request from the recipient's
- * device. Each names what it will do, so the confirmation prompt is specific
- * rather than a generic "proceed?": a button's label, and for `http` its
- * method, URL, body, and header names — never header values, which can hold
- * credentials — and for `broadcast` its intent and extras. Every
- * caller-supplied value renders as one code span with its invisible characters
- * escaped, so `[safe](https://evil)` reads as the string it is, never as a
- * link, and no value can add a line or reorder the text around it. A
- * destination — the email address, the call's number, a broadcast's intent, an
- * `http` button's URL — is shown whole through `promptTarget()`, so the host a
- * request reaches is always in the prompt; every other value is an excerpt
- * through `promptLiteral()`. A plain notification — or a `view` / `copy`
- * button, which does nothing until the recipient taps it — returns an empty
- * list and never prompts.
+ * device. Read from the request that is hashed and sent, never the raw input,
+ * so a line stands for exactly what ntfy is asked to do. Each names what it
+ * will do, so the confirmation prompt is specific rather than a generic
+ * "proceed?": a button's label, and for `http` its method, URL, body, and
+ * header names — never header values, which can hold credentials — and for
+ * `broadcast` its intent and extras. Every caller-supplied value renders as one
+ * code span with its invisible characters escaped, so `[safe](https://evil)`
+ * reads as the string it is, never as a link, and no value can add a line or
+ * reorder the text around it. A destination is shown whole, so the host a
+ * request reaches is always in the prompt: the email address through
+ * `promptEmail()` and an `http` button's URL through `promptUrl()`, which add
+ * the ASCII form of a domain or host written outside ASCII, and the call's
+ * number and a broadcast's intent, which name no host, through
+ * `promptTarget()`. Every other value is an excerpt through `promptLiteral()`.
+ * A plain notification — or a `view` / `copy` button, which does nothing until
+ * the recipient taps it — returns an empty list and never prompts.
  */
-function outOfBandSideEffects(input: Input): string[] {
+function outOfBandSideEffects({ actions = [], call, email }: NtfyPublishRequest): string[] {
   const effects: string[] = [];
-  if (input.email) effects.push(`an email forward to ${promptTarget(input.email)}`);
-  if (input.call) effects.push(`a voice call to ${promptTarget(input.call)}`);
-  for (const action of input.actions ?? []) {
+  if (email !== undefined) effects.push(`an email forward to ${promptEmail(email)}`);
+  if (call !== undefined) effects.push(`a voice call to ${promptTarget(call)}`);
+  for (const action of actions) {
     if (action.action === 'broadcast') {
-      const intent = action.intent ? `intent ${promptTarget(action.intent)}` : 'the default intent';
+      const intent =
+        action.intent === undefined
+          ? 'the default intent'
+          : `intent ${promptTarget(action.intent)}`;
       const parts = [`an Android broadcast button ${promptLiteral(action.label)} with ${intent}`];
       const extras = Object.entries(action.extras ?? {});
       if (extras.length > 0) {
@@ -416,10 +434,10 @@ function outOfBandSideEffects(input: Input): string[] {
       effects.push(parts.join(', '));
     }
     if (action.action === 'http') {
-      // ntfy stores a blank method as none, which the app sends as POST.
-      const method = promptLiteral(action.method || 'POST');
+      // A button sent without a method fires a POST.
+      const method = promptLiteral(action.method ?? 'POST');
       const parts = [
-        `an HTTP ${method} button ${promptLiteral(action.label)} targeting ${promptTarget(action.url)}`,
+        `an HTTP ${method} button ${promptLiteral(action.label)} targeting ${promptUrl(action.url)}`,
       ];
       if (action.body) parts.push(`body ${promptLiteral(action.body)}`);
       const headers = Object.keys(action.headers ?? {});
@@ -497,7 +515,7 @@ export const ntfyPublishMessage = tool('ntfy_publish_message', {
     {
       reason: 'invalid_attachment',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'ntfy rejected the `attach` URL as malformed, or answered HTTP 500 to a publish carrying `filename` without `attach`, whose body ntfy v2.20.0 and later fail to store as a file',
+      when: "ntfy rejected the `attach` URL as malformed, or a publish carrying `filename` without `attach` got ntfy's own HTTP 500 (`50001`), as ntfy v2.20.0 and later fail to store its body as a file",
       recovery:
         "Pass `attach` an absolute URL (`https://host/path/file.jpg`) to an already-hosted file — the recipient device fetches it, so a local path will not work, and shortening the message will not help. When `filename` was set without `attach`, pass the hosted file's URL as `attach` alongside it, or drop `filename` to send the text as a plain message.",
       thrownBy: 'service',
@@ -513,19 +531,19 @@ export const ntfyPublishMessage = tool('ntfy_publish_message', {
     {
       reason: 'upstream_unreachable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "DNS could not resolve the server's host, the connection was refused, or the TLS handshake rejected the server's certificate (self-signed, expired, from an untrusted CA, or issued for another host), until the retries or the call deadline ran out; or the server answered with a 5xx that outlasted the retries, or with a 5xx whose `Retry-After` is longer than the call can wait.",
+      when: "DNS could not resolve the server's host, the connection was refused, or the TLS handshake rejected the server's certificate (self-signed, expired, from an untrusted CA, or issued for another host), until the retries or the call deadline ran out; or the server answered HTTP 408, 425, or 503, either until the retries or the call deadline ran out or with a `Retry-After` longer than the call can wait.",
       retryable: true,
       recovery:
-        'When the error carries `retryAfter`, the ntfy server is answering and asked for that wait: resend the publish once it has passed. Otherwise verify the configured `NTFY_BASE_URL` (or per-call `base_url`) resolves and is reachable, and that an `https://` URL presents a valid, unexpired certificate issued for that host by a CA this server trusts; check network connectivity, then retry.',
+        'When the error carries `retryAfter`, the ntfy server is answering and asked for that wait: resend the publish once it has passed. When it carries none and the message names HTTP 408, 425, or 503, the server or a proxy in front of it is answering but did not take the publish: wait a little, then resend. Otherwise verify the configured `NTFY_BASE_URL` (or per-call `base_url`) resolves and is reachable, and that an `https://` URL presents a valid, unexpired certificate issued for that host by a CA this server trusts; check network connectivity, then retry.',
       thrownBy: 'service',
     },
     {
       reason: 'upstream_malformed',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The publish may have reached the server, but no usable answer came back: the connection reset or closed, or the request timeout or the call deadline passed, before any reply arrived; or the server answered with a 2xx success but a reply that is not an ntfy message (an empty body, an HTML page, JSON without ntfy's message fields) or that could not be read in full. Not retried, since the notification may already be out.",
+      when: "The publish may have reached the server, but no usable answer came back: the connection reset or closed, or the request timeout or the call deadline passed, before any reply arrived; or the server answered with any other 5xx than a 501, a 503, or the 500 `invalid_attachment` covers, such as ntfy's own 500 or a gateway's 502 or 504; or it answered with a 2xx success but a reply that is not an ntfy message (an empty body, an HTML page, JSON without ntfy's message fields) or that could not be read in full. Not retried, since the notification may already be out.",
       retryable: false,
       recovery:
-        'The notification may already have been delivered — call `ntfy_fetch_messages` on the topic before resending, so a resend does not deliver it twice. Fetch with the same `base_url` this publish used, and with `scheduled: true` if it set `delay`; without them the fetch cannot see this message. A publish sent with `cache: false` is never stored, so no fetch can show it: resend it only if a second notification is acceptable. If `base_url` (or the configured `NTFY_BASE_URL`) does not point at an ntfy server, correct it first.',
+        'The notification may already have been delivered — call `ntfy_fetch_messages` on the topic before resending, so a resend does not deliver it twice. Fetch with the same `base_url` this publish used, and with `scheduled: true` if it set `delay`; without them the fetch cannot see this message. A publish sent with `cache: false` is never stored, so no fetch can show it: resend it only if a second notification is acceptable. If `base_url` (or the configured `NTFY_BASE_URL`) does not point at an ntfy server, correct it first. When ntfy itself answered HTTP 500, it may have delivered the message without storing it, so a fetch that does not show it proves nothing: resend only if a second notification is acceptable.',
       thrownBy: 'service',
     },
     {
@@ -550,7 +568,17 @@ export const ntfyPublishMessage = tool('ntfy_publish_message', {
       });
     }
 
+    // ntfy drops a blank tag, except one between others, which it stores empty.
     const tags = input.tags?.filter((tag) => present(tag) !== undefined);
+    /**
+     * The one body that is prompted for, hashed, and sent. A blank field is left
+     * out, which is how ntfy reads it: it trims `click`, `attach`, `icon`,
+     * `filename`, `delay`, `timezone`, `email`, and `call` and takes a blank one
+     * as unset. So a blank `email` or `call` asks nothing, a blank `delay`
+     * publishes at once, and `NtfyService.publish`, which reads `filename` and
+     * `attach` by presence to tell a publish ntfy stores as a file, never sees
+     * either blank.
+     */
     const requestBody: NtfyPublishRequest = {
       topic,
       message: input.message,
@@ -560,29 +588,57 @@ export const ntfyPublishMessage = tool('ntfy_publish_message', {
       tags: tags?.length ? tags : undefined,
       click: present(input.click),
       attach: present(input.attach),
-      icon: input.icon,
+      icon: present(input.icon),
       filename: present(input.filename),
       markdown: input.markdown,
-      actions: input.actions?.length ? (input.actions as NtfyAction[]) : undefined,
+      actions: input.actions?.length
+        ? (input.actions.map(outboundAction) as NtfyAction[])
+        : undefined,
       delay: present(input.delay),
       timezone: present(input.timezone),
-      email: input.email,
-      call: input.call,
+      email: present(input.email),
+      call: present(input.call),
       sequence_id: input.sequence_id,
       cache: input.cache,
       firebase: input.firebase,
     };
 
+    // ntfy refuses only an empty one, and delivers a button whose URL is whitespace.
+    const blankUrl =
+      requestBody.actions?.findIndex((a) => a.action === 'http' && !present(a.url)) ?? -1;
+    if (blankUrl !== -1) {
+      throw validationError(
+        `actions[${blankUrl}].url is blank; an http button needs the absolute URL its request goes to.`,
+        {
+          recovery: {
+            hint: 'Set that `url` to the absolute URL the button should call (`https://host/path`), or drop the button, then resend.',
+          },
+        },
+      );
+    }
+    const encoded = encodedWordField(requestBody);
+    if (encoded !== undefined) {
+      throw validationError(
+        `${encoded} holds an RFC 2047 encoded-word, which ntfy decodes, so it would act on other text than was sent.`,
+        {
+          recovery: {
+            hint: 'Send the text itself: the publish goes out as JSON, which carries any character, so nothing needs encoding. `email`, `call`, `delay`, `timezone`, and `actions` cannot hold a word ntfy decodes: `=?utf-8?q?…?=` or `=?utf-8?b?…?=`, or either in `iso-8859-1` or `us-ascii`.',
+          },
+        },
+      );
+    }
+
     const overrideBase = normalizeBaseOverride(input.base_url);
     const baseUrl = overrideBase ?? getNtfyService().baseUrl;
 
-    const sideEffects = outOfBandSideEffects(input);
+    const sideEffects = outOfBandSideEffects(requestBody);
     if (sideEffects.length > 0) {
       /**
        * The first line names the server as the base the record's target is
-       * built from, whole, and the schedule as sent: a blank `delay` goes out
-       * as none, and ntfy ignores `timezone` without one. `delay` is quoted
-       * rather than read as a time, since it may be a duration or an instant.
+       * built from, whole and with the ASCII form of a host written outside
+       * ASCII, and the schedule as sent: a blank `delay` goes out as none, and
+       * ntfy ignores `timezone` without one. `delay` is quoted rather than read
+       * as a time, since it may be a duration or an instant.
        */
       const { delay, timezone } = requestBody;
       const zone = timezone === undefined ? '' : ` and timezone ${promptLiteral(timezone)}`;
@@ -592,7 +648,7 @@ export const ntfyPublishMessage = tool('ntfy_publish_message', {
         operation: 'ntfy_publish_message',
         target: `${baseUrl}/${topic}`,
         request: { url: `${baseUrl}/`, body: requestBody },
-        message: `Publish to ntfy topic ${promptLiteral(topic)} at ${promptTarget(baseUrl)}${schedule} with:\n${sideEffects.map((effect) => `- ${effect}`).join('\n')}`,
+        message: `Publish to ntfy topic ${promptLiteral(topic)} at ${promptUrl(baseUrl)}${schedule} with:\n${sideEffects.map((effect) => `- ${effect}`).join('\n')}`,
       });
       if (consent === 'declined') {
         throw ctx.fail(

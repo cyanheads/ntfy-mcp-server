@@ -13,8 +13,8 @@
  * line or as a mid-stream ntfy error line (`rate_limited`), an answer that
  * never reached an ntfy topic route (`not_ntfy_endpoint`), and ntfy's
  * `upstreamTruncated` replay cap. Against a fake ntfy window: blank and
- * whitespace `since`/filter normalization as sent upstream, and `cursor`
- * paging — full-window walks, arrivals and expiry between pages, stale
+ * whitespace (U+0085 included) `since`/filter normalization as sent upstream,
+ * and `cursor` paging — full-window walks, arrivals and expiry between pages, stale
  * cursors (`cursor_not_found`), boundaries, and the `totalCount` / `nextCursor`
  * enrichment and notice on both surfaces. Message rows on both surfaces: the
  * body cut before a surrogate pair, `icon`, body `encoding`, action ids, and
@@ -24,7 +24,8 @@
  * stream on a `base_url` host, the calls that never wait, ntfy's filters,
  * timeout, failure before and after the stream opened, the per-process cap,
  * the clamp in both modes, the call deadline, cancellation, and `scheduled` on
- * a waited row.
+ * a waited row. A negative duration `since`: its notice in every state a call
+ * can end in, the advice it replaces, and every other `since` form unchanged.
  * @module tests/tools/ntfy-fetch-messages.tool
  */
 
@@ -1102,25 +1103,28 @@ describe('ntfyFetchMessages against a stubbed ntfy upstream', () => {
         headers: { 'content-type': 'application/json' },
       });
 
-    it('labels 40008 `invalid since parameter` as `invalid_since` with the `since` recovery', async () => {
-      stubUpstream(
-        rejection(
-          40008,
-          'invalid since parameter',
-          'https://ntfy.sh/docs/subscribe/api/#fetch-cached-messages',
-        ),
-      );
-      const result = await runToolContract(ntfyFetchMessages, { topic: 'alerts', since: '1d' });
-      const error = errorOf(result);
-      expect(error.data.reason).toBe('invalid_since');
-      expect(error.message).toContain('invalid since parameter');
-      expect(error.data.recovery).toMatchObject({
-        hint: expect.stringContaining('Unix timestamp'),
-      });
-      const rendered = readCommonMark(textOf(result));
-      expect(rendered).toContain('invalid_since');
-      expect(rendered).toContain('Unix timestamp');
-    });
+    it.each(['1d', '-1d', '-9999999h'])(
+      'labels 40008 `invalid since parameter` on %j as `invalid_since` with the `since` recovery',
+      async (since) => {
+        stubUpstream(
+          rejection(
+            40008,
+            'invalid since parameter',
+            'https://ntfy.sh/docs/subscribe/api/#fetch-cached-messages',
+          ),
+        );
+        const result = await runToolContract(ntfyFetchMessages, { topic: 'alerts', since });
+        const error = errorOf(result);
+        expect(error.data.reason).toBe('invalid_since');
+        expect(error.message).toContain('invalid since parameter');
+        expect(error.data.recovery).toMatchObject({
+          hint: expect.stringContaining('Unix timestamp'),
+        });
+        const rendered = readCommonMark(textOf(result));
+        expect(rendered).toContain('invalid_since');
+        expect(rendered).toContain('Unix timestamp');
+      },
+    );
 
     it.each([
       [40010, 'invalid request: topic name is not allowed', undefined],
@@ -1702,6 +1706,80 @@ describe('ntfyFetchMessages filters and paging against a fake ntfy window', () =
       expect(structured.appliedFilters).toBeUndefined();
       expect(structured.notice).toBeUndefined();
       expect(text).not.toContain('**Filters:**');
+    });
+
+    /** Blank to ntfy, whose `strings.TrimSpace` removes U+0085, and not to `String.prototype.trim()`. */
+    describe.each([
+      ['U+0085', '\u0085'],
+      ['U+0085 padded with a space and a tab', ' \u0085\t'],
+      ['U+0085 before a byte-order mark', '\u0085\uFEFF'],
+    ])('the blank %s', (_name, blank) => {
+      it('as `since` sends and echoes the `10m` default, never ntfy `all`', async () => {
+        const { structured } = await call({ topic: 'alerts', since: blank });
+        expect(sent[0]?.searchParams.get('since')).toBe('10m');
+        expect(structured.since).toBe('10m');
+        expect(structured.notice).toContain('(since `10m`)');
+      });
+
+      it('as `id` sends no filter and keeps list bodies capped', async () => {
+        store = [env(1, 'd'.repeat(720)), env(2, 'd'.repeat(720))];
+        const { structured } = await call({ topic: 'alerts', since: 'all', id: blank });
+        expect(sent[0]?.searchParams.has('id')).toBe(false);
+        expect(structured.messages.map((m) => m.messageTruncated)).toEqual([220, 220]);
+        expect(structured.appliedFilters).toBeUndefined();
+      });
+
+      it('as every filter is neither sent, echoed, nor named in the notice', async () => {
+        const { structured, text } = await call({
+          topic: 'alerts',
+          since: '1h',
+          id: blank,
+          title: blank,
+          message: blank,
+          tags: [blank],
+        });
+        expect([...(sent[0]?.searchParams.keys() ?? [])]).toEqual(['poll', 'since']);
+        expect(structured.appliedFilters).toBeUndefined();
+        expect(structured.notice).toMatch(
+          /^No messages on topic `alerts` \(since `1h`\)\. Try a wider `since` window or verify the topic name\./,
+        );
+        expect(text).not.toContain('**Filters:**');
+      });
+
+      it('as one of several tags leaves the others as the filter', async () => {
+        const { structured } = await call({
+          topic: 'alerts',
+          since: 'all',
+          tags: ['warning', blank, 'disk'],
+        });
+        expect(sent[0]?.searchParams.get('tags')).toBe('warning,disk');
+        expect(structured.appliedFilters).toEqual({ tags: ['warning', 'disk'] });
+      });
+
+      it('as `cursor` is unset', async () => {
+        store = range(1, 30);
+        const { result, structured } = await call({ topic: 'alerts', since: 'all', cursor: blank });
+        expect(result.isError).toBeFalsy();
+        expect(ids(structured.messages)).toEqual(ids(range(11, 30)));
+      });
+    });
+
+    it('strips a byte-order mark as `trim()` does, and sends every other edge character as given', async () => {
+      const { structured } = await call({
+        topic: 'alerts',
+        since: '\uFEFF2h',
+        title: '\uFEFFBackup',
+        message: '\u0085done',
+        tags: ['\uFEFF', '\uFEFFdisk'],
+      });
+      expect(structured.since).toBe('2h');
+      expect(structured.appliedFilters).toEqual({
+        title: 'Backup',
+        message: '\u0085done',
+        tags: ['disk'],
+      });
+      expect(sent[0]?.searchParams.get('title')).toBe('Backup');
+      expect(sent[0]?.searchParams.get('message')).toBe('\u0085done');
     });
 
     it('trims filter values the way ntfy does, and echoes the trimmed values that were sent', async () => {
@@ -2533,6 +2611,219 @@ describe('ntfyFetchMessages numeric `since` (#52)', () => {
     expect(since).toContain('a Unix timestamp in seconds');
     const entry = ntfyFetchMessages.errors?.find((e) => e.reason === 'invalid_since');
     expect(entry?.when).toContain('1000000000000 or more');
+  });
+});
+
+/** The sentence that opens `notice` when ntfy reads `since` as `ahead` after its own clock (#76). */
+const opensAhead = (since: string, ahead: string) =>
+  `ntfy reads \`since\` \`${since}\` as ${ahead} from now, so the window holds no message published before this call, only delayed ones due after that time, which need \`scheduled: true\`; for the last ${ahead}, use \`${ahead}\`.`;
+
+describe('ntfyFetchMessages negative duration `since` (#76)', () => {
+  /** Delayed messages still queued, due 20 m, 30 m, and 2 h after the poll. */
+  const window: NtfyMessage[] = [1_200, 1_800, 7_200].map((dueIn, i) => ({
+    id: `due00000000${i + 1}`,
+    time: 1_794_636_500 + dueIn,
+    event: 'message' as const,
+    topic: 'alerts',
+  }));
+  const start = String(window[0]?.time);
+
+  type Structured = {
+    messages: Array<{ id: string }>;
+    count: number;
+    nextCursor?: string;
+    notice?: string;
+    since: string;
+  };
+
+  /** One call against a poll that answers `messages`: both surfaces, and the `since` it was sent. */
+  async function call(
+    args: Record<string, unknown>,
+    messages: NtfyMessage[] = [],
+    upstreamTruncated = false,
+  ) {
+    const fetch = stubFetch(freshService(), messages, upstreamTruncated);
+    const result = await runToolContract(ntfyFetchMessages, { topic: 'alerts', ...args });
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as Structured;
+    const text = textOf(result);
+    // The notice reaches `content[]` whole, or not at all.
+    if (structured.notice !== undefined) expect(text).toContain(`> ${structured.notice}`);
+    return { sentSince: fetch.mock.calls[0]?.[0].since, structured, text };
+  }
+
+  beforeEach(() => {
+    resetNtfyService();
+    process.env.NTFY_BASE_URL = 'https://ntfy.test';
+    resetServerConfig();
+  });
+  afterEach(() => {
+    delete process.env.NTFY_BASE_URL;
+    resetServerConfig();
+    resetNtfyService();
+    vi.restoreAllMocks();
+  });
+
+  describe.each([
+    ['-10m', '10m'],
+    ['-1h30m', '1h30m'],
+    ['-1.5h', '1.5h'],
+    ['-.5h', '.5h'],
+    ['-5.m', '5.m'],
+    ['-0h1m', '0h1m'],
+    ['-0.25s', '0.25s'],
+    ['-1500ms', '1500ms'],
+    ['-1µs', '1µs'],
+    ['-1μs', '1μs'],
+    ['-1ns', '1ns'],
+    [' -10m ', '10m'],
+  ])('%j', (since, ahead) => {
+    it.each([false, true])(
+      'explains an empty window and names it, without advice that cannot help (scheduled: %s)',
+      async (scheduled) => {
+        const { sentSince, structured } = await call({ since, scheduled });
+        expect(sentSince).toBe(since.trim());
+        expect(structured.since).toBe(since.trim());
+        expect(structured.notice).toBe(
+          `${opensAhead(since.trim(), ahead)} No messages on topic \`alerts\` (since \`${since.trim()}\`).`,
+        );
+      },
+    );
+
+    it('explains a window that holds delayed messages', async () => {
+      const { structured } = await call({ since, scheduled: true }, window);
+      expect(structured.count).toBe(3);
+      expect(structured.notice).toBe(opensAhead(since.trim(), ahead));
+    });
+  });
+
+  it('spells the notice out for `-10m`', async () => {
+    const { structured } = await call({ since: '-10m' });
+    expect(structured.notice).toBe(
+      'ntfy reads `since` `-10m` as 10m from now, so the window holds no message published before this call, only delayed ones due after that time, which need `scheduled: true`; for the last 10m, use `10m`. No messages on topic `alerts` (since `-10m`).',
+    );
+  });
+
+  it('still names the filters on an empty result', async () => {
+    const { structured } = await call({ since: '-10m', title: 'Backup', tags: ['disk'] });
+    expect(structured.notice).toBe(
+      `${opensAhead('-10m', '10m')} No messages on topic \`alerts\` (since \`-10m\`) with filters title=\`Backup\`, tags=[\`disk\`].`,
+    );
+  });
+
+  it('keeps the sentence for a `wait_seconds` that `id` turned off', async () => {
+    const { structured } = await call({ since: '-10m', id: 'AbCdEf123456', wait_seconds: 5 });
+    expect(structured.notice).toBe(
+      `${opensAhead('-10m', '10m')} No messages on topic \`alerts\` (since \`-10m\`) with filters id=\`AbCdEf123456\`. \`wait_seconds\` is ignored when \`id\` is set: no new message carries an existing ID.`,
+    );
+  });
+
+  it('leads the `limit` guidance, whose cursor pins the first due time', async () => {
+    const { structured } = await call({ since: '-10m', scheduled: true, limit: 1 }, window);
+    expect(structured.messages.map((m) => m.id)).toEqual(['due000000003']);
+    expect(structured.nextCursor).toBe(`due000000001@${start}`);
+    expect(structured.notice).toBe(
+      `${opensAhead('-10m', '10m')} 3 messages matched (\`totalCount\`) but \`limit\` was 1, so this response holds the newest 1 and leaves out the older 2. To read the whole window oldest-first, call again with \`cursor\` set to \`due000000001@${start}\` and the same \`topic\`, \`since\`, and filters, then pass each response's \`nextCursor\` as the next \`cursor\`. Or raise \`limit\` to 3 to get the whole window in one call.`,
+    );
+  });
+
+  it("leads ntfy's replay-cap sentence", async () => {
+    const { structured } = await call({ since: '-10m', scheduled: true }, window, true);
+    expect(structured.notice).toBe(
+      `${opensAhead('-10m', '10m')} ntfy capped this replay at its per-topic size limit and dropped the oldest messages in the window before responding; they are not reachable through this server, and these 3 messages are what ntfy returned.`,
+    );
+  });
+
+  it('stays off a cursor page that polls from its pinned start, whose `since` and cursor are unchanged', async () => {
+    const cursor = `due000000001@${start}`;
+    const first = await call({ since: '-10m', scheduled: true, limit: 1, cursor }, window);
+    expect(first.sentSince).toBe(start);
+    expect(first.structured.since).toBe(start);
+    expect(first.structured.nextCursor).toBe(`due000000002@${start}`);
+    expect(first.structured.notice).toBe(
+      `This page holds 1 of the 3 messages in the window (\`totalCount\`), oldest-first from \`cursor\`. For the next page, call again with \`cursor\` set to \`due000000002@${start}\` and the same \`topic\`, \`since\`, and filters.`,
+    );
+    const last = await call(
+      { since: '-10m', scheduled: true, limit: 1, cursor: `due000000003@${start}` },
+      window,
+    );
+    expect(last.structured.notice).toBe(
+      'Last page: this message ends the window (`totalCount` 3); the earlier pages hold the rest.',
+    );
+  });
+
+  it('leads a cursor page under a bare message-ID cursor, which sends the negative duration itself', async () => {
+    const { sentSince, structured } = await call(
+      { since: '-10m', scheduled: true, limit: 1, cursor: 'due000000003' },
+      window,
+    );
+    expect(sentSince).toBe('-10m');
+    expect(structured.notice).toBe(
+      `${opensAhead('-10m', '10m')} Last page: this message ends the window (\`totalCount\` 3); the earlier pages hold the rest.`,
+    );
+  });
+
+  describe('every other `since` keeps its sentences', () => {
+    const QUEUED =
+      'A delayed message ntfy has not delivered yet is returned only with `scheduled: true`.';
+
+    it.each([
+      ['10m', ''],
+      ['+10m', ''],
+      ['-0s', ''],
+      ['-0.0h', ''],
+      ['-0h0m', ''],
+      ['+0s', ''],
+      ['latest', ''],
+      ['none', ''],
+      ['1700000000', ''],
+      ['abcDEF123456', ''],
+      ['1000000000ns', ''],
+      [
+        '-10',
+        'ntfy reads `since` `-10` as Unix seconds, 1969-12-31T23:59:50Z, not as a duration; for a duration, add a unit, such as `10m`. ',
+      ],
+      [
+        '-0',
+        'ntfy reads `since` `-0` as Unix seconds, 1970-01-01T00:00:00Z, not as a duration; for a duration, add a unit, such as `10m`. ',
+      ],
+      [
+        '123456789012',
+        'ntfy reads the 12-digit `since` `123456789012` as a message ID, not a Unix timestamp; an ID it does not hold returns the whole cache. ',
+      ],
+    ])('%j', async (since, lead) => {
+      const empty = await call({ since });
+      expect(empty.structured).toEqual({
+        messages: [],
+        topic: 'alerts',
+        since,
+        count: 0,
+        totalCount: 0,
+        truncated: false,
+        notice: `${lead}No messages on topic \`alerts\` (since \`${since}\`). Try a wider \`since\` window or verify the topic name. ${QUEUED} ${JUST_PUBLISHED}`,
+      });
+      const rows = await call({ since, scheduled: true }, window);
+      expect(rows.structured.count).toBe(3);
+      expect(rows.structured.notice ?? '').toBe(lead.trim());
+    });
+
+    it('`all`, with `scheduled: true` and a filter', async () => {
+      const { structured } = await call({ since: 'all', scheduled: true, title: 'Backup' });
+      expect(structured.notice).toBe(
+        `No messages on topic \`alerts\` (since \`all\`) with filters title=\`Backup\`. That window is everything ntfy still caches, so drop filters or verify the topic name. ${JUST_PUBLISHED}`,
+      );
+    });
+  });
+
+  it('says what a negative duration means in `since`, and names every notice case in `notice`', () => {
+    const { since } = ntfyFetchMessages.input.shape;
+    expect(since.description).toContain('`-10m` is ten minutes from now');
+    const notice = ntfyFetchMessages.enrichment?.notice.description;
+    expect(notice).toContain('empty or truncated');
+    expect(notice).toContain('when the call waited');
+    expect(notice).toContain('as Unix seconds');
+    expect(notice).toContain('as a message ID');
+    expect(notice).toContain('a negative duration');
   });
 });
 
@@ -3550,6 +3841,95 @@ describe('ntfyFetchMessages `wait_seconds` (#61)', () => {
       for (const caller of callers) caller.abort();
       await vi.advanceTimersByTimeAsync(0);
     }
+  });
+
+  describe('under a negative duration `since`, which no poll of published messages satisfies (#76)', () => {
+    const ahead = opensAhead('-10m', '10m');
+    const named = 'No messages on topic `alerts` (since `-10m`).';
+
+    it('returns a message published during the wait, the arrival sentence after the notice', async () => {
+      const { calls, streams } = upstream();
+      const call = await start({ topic: TOPIC, since: '-10m', wait_seconds: 30 });
+      expect(calls.map(({ url }) => url.searchParams.get('since'))).toEqual(['-10m', '-10m']);
+      streams[0]?.send(openLine(NTFY_NOW));
+      await vi.advanceTimersByTimeAsync(3_000);
+      streams[0]?.send(JSON.stringify(row('m1')));
+      await vi.advanceTimersByTimeAsync(0);
+
+      const notice = `${ahead} Arrived after 3 s of waiting. To wait for the next message, call again with \`since\` set to this message's \`id\`; a row that shares its \`time\` may have been published before it.`;
+      expect(structured(call)).toMatchObject({
+        messages: [{ id: 'm1' }],
+        since: '-10m',
+        count: 1,
+        waitedSeconds: 3,
+        notice,
+      });
+      expect(text(call)).toContain(`**waitedSeconds:** 3\n> ${notice}`);
+    });
+
+    it('times out with the sentence that says to keep waiting, beside the clamp', async () => {
+      const { streams } = upstream();
+      const call = await start({ topic: TOPIC, since: '-10m', wait_seconds: 90 });
+      streams[0]?.send(openLine(NTFY_NOW));
+      await vi.advanceTimersByTimeAsync(40_000);
+
+      const notice = `${ahead} ${named} None arrived during the 40-second wait; call again with the same arguments to keep waiting. \`wait_seconds\` 90 was served as 40, the most one call waits.`;
+      expect(structured(call)).toMatchObject({ count: 0, waitedSeconds: 40, notice });
+      expect(text(call)).toContain(`> ${notice}`);
+    });
+
+    it.each([false, true])(
+      'names what ended a failed wait without offering a later poll in its place (scheduled: %s)',
+      async (scheduled) => {
+        const { streams } = upstream();
+        const call = await start({ topic: TOPIC, since: '-10m', scheduled, wait_seconds: 30 });
+        streams[0]?.send(openLine(NTFY_NOW));
+        await vi.advanceTimersByTimeAsync(4_000);
+        streams[0]?.close();
+        await vi.advanceTimersByTimeAsync(0);
+
+        const notice = `${ahead} ${named} The wait ended after 4 s: \`the stream closed before any message arrived\`.`;
+        expect(structured(call)).toMatchObject({ count: 0, waitedSeconds: 4, notice });
+        expect(text(call)).toContain(`> ${notice}`);
+      },
+    );
+
+    it('names what kept a wait from starting, without offering a later poll in its place', async () => {
+      upstream({
+        stream: () =>
+          new Response(SUBSCRIPTION_LIMIT, {
+            status: 429,
+            headers: { 'content-type': 'application/json' },
+          }),
+      });
+      const call = await start({ topic: TOPIC, since: '-10m', wait_seconds: 30 });
+      expect(structured(call)).toMatchObject({
+        waitedSeconds: 0,
+        notice: `${ahead} ${named} The wait could not start: \`ntfy returned HTTP 429: limit reached: too many active subscriptions (see https://ntfy.sh/docs/publish/#limitations)\`.`,
+      });
+    });
+
+    it('keeps the busy sentence', async () => {
+      const service = waitService();
+      upstream();
+      vi.spyOn(service, 'waitForMessage').mockResolvedValue({ outcome: 'busy' });
+      const call = await start({ topic: TOPIC, since: '-10m', wait_seconds: 30 });
+      expect(structured(call)).toMatchObject({
+        waitedSeconds: 0,
+        notice: `${ahead} ${named} This server already has ${MAX_OPEN_WAITS} waits open, the most it runs at once, so this call returned without waiting.`,
+      });
+    });
+  });
+
+  it('waits under an `id` that is blank to ntfy, which is no filter', async () => {
+    const { calls, streams } = upstream();
+    const call = await start({ topic: TOPIC, id: '\u0085', wait_seconds: 30 });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.url.searchParams.has('id')).toBe(false);
+    streams[0]?.send(openLine(NTFY_NOW), JSON.stringify(row('m1')));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(structured(call)).toMatchObject({ messages: [{ id: 'm1' }], count: 1 });
+    expect(structured(call)).not.toHaveProperty('appliedFilters');
   });
 
   describe('the `wait_seconds` cap', () => {

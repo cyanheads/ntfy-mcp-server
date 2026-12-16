@@ -488,6 +488,23 @@ describe('isUpstreamMalformed', () => {
     expect(isUpstreamUnreachable(err)).toBe(true);
   });
 
+  it('matches a final 5xx to a publish, which only the suffix makes look unreachable', () => {
+    // A 502 that named a wait: never retried, so the wait alone makes it no outage.
+    const data = { status: 502, reason: 'upstream_malformed', retryable: false, retryAfter: '2' };
+    const line = 'ntfy.test returned HTTP 502 Bad Gateway.';
+    const final = new McpError(JsonRpcErrorCode.ServiceUnavailable, line, data);
+    expect(isUpstreamMalformed(final)).toBe(true);
+    expect(isUpstreamUnreachable(final)).toBe(false);
+    // Cut off by the call deadline, it carries the suffix, so callers must check this first.
+    const cutOff = new McpError(
+      JsonRpcErrorCode.ServiceUnavailable,
+      `${line} (failed after 1 attempt)`,
+      { ...data, retryAttempts: 1 },
+    );
+    expect(isUpstreamMalformed(cutOff)).toBe(true);
+    expect(isUpstreamUnreachable(cutOff)).toBe(true);
+  });
+
   it('does not match other reasons, a reason-less 5xx, or non-errors', () => {
     expect(
       isUpstreamMalformed(

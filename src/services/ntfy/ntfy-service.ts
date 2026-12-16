@@ -13,9 +13,11 @@
  * publish goes further: ntfy acts on it before it answers, so one that got no
  * answer at all — a reset, a closed socket, a timeout — may already be out, and
  * it is resent only when the failure shows it never left: a refused connection,
- * a host that did not resolve, or a TLS certificate the handshake rejected. A
- * clear or delete that got no answer is retried, since repeating one changes
- * nothing a subscriber sees, and so is a poll.
+ * a host that did not resolve, or a TLS certificate the handshake rejected. One
+ * answered with a 5xx may be out too, and is resent only on a 503, which says
+ * the request was not handled (see `mayFollowDelivery`). A clear or delete that
+ * got no answer or a 5xx is retried, since repeating one changes nothing a
+ * subscriber sees, and so is a poll.
  *
  * Overrides are also validated before they are dereferenced: absolute
  * `http(s)` form always, plus a public-address requirement and a redirect block
@@ -368,27 +370,47 @@ function maskTopics(
 /**
  * A publish ntfy stores as a file: `filename` names it and no `attach` points
  * at one hosted elsewhere, so ntfy writes the message body to its attachment
- * store under that name. The publish tool sends neither field blank.
+ * store under that name. ntfy v2.20.0 and later fail that write for every JSON
+ * publish with a 500 `50001` — the attachment store is handed the `message`
+ * text but told the whole JSON request's length — so every attempt gets the
+ * same answer and none delivers anything. The publish tool sends neither field
+ * blank.
  */
 function storesBodyAsFile(body: NtfyPublishRequest): boolean {
   return body.filename !== undefined && body.attach === undefined;
 }
 
 /**
- * ntfy's own 500 `50001` to a publish it stores as a file. ntfy v2.20.0 and
- * later fail that write for every JSON publish — the attachment store is handed
- * the `message` text but told the whole JSON request's length — so every
- * attempt gets the same answer and none stores anything. Marked
- * `retryable: false`, which `withRetry` fails on the first attempt instead of
- * re-sending a publish that cannot succeed, and labelled with the publish
- * contract's `invalid_attachment`.
+ * Whether a publish answered with `status` may already be out, so that a resend
+ * could deliver it twice: any 5xx but a 501 or a 503. ntfy answers its generic
+ * 500 `50001` when its cache write fails, after it has dispatched the message,
+ * and for failures before that; a gateway answers 502, 504, or a code of its
+ * own when it loses ntfy's answer, and the same when it never reached ntfy. No
+ * reply tells the two apart.
+ *
+ * A 503 says the request was not handled: ntfy sends it (`50301`) while it
+ * drains, before it acts on the publish, and a gateway while ntfy is down. Some
+ * gateways (Envoy, Varnish) also send one when the connection broke after they
+ * forwarded the request, so behind those a resend can still deliver twice. A
+ * 501 says the method is not implemented, and keeps the label
+ * {@link ntfyHttpError} gives it.
+ *
+ * Read from the status alone: a body cut off mid-read loses ntfy's envelope.
  */
-function fileStoreFailure(err: McpError): McpError {
-  return new McpError(err.code, err.message, {
-    ...err.data,
-    reason: 'invalid_attachment',
-    retryable: false,
-  });
+function mayFollowDelivery(status: number): boolean {
+  return status >= 500 && status !== 501 && status !== 503;
+}
+
+/**
+ * A 5xx to a publish as a failure that is not sent again, labelled with the
+ * publish contract's `reason` for it and marked `retryable: false`, which
+ * `withRetry` fails on that attempt. Always a `ServiceUnavailable`, the code
+ * the contract declares for `upstream_malformed`, where a 504 arrives as a
+ * `Timeout`.
+ */
+function finalAnswer(err: McpError, reason: 'invalid_attachment' | 'upstream_malformed'): McpError {
+  // The spread keeps the marker that holds `body` and `responseBody` off the wire.
+  return serviceUnavailable(err.message, { ...err.data, reason, retryable: false });
 }
 
 /**
@@ -491,11 +513,12 @@ export class NtfyService {
    * the published values plus the server-assigned `id`/`time`/`expires`,
    * beside the quota the same response reported. A `200` whose body is not
    * that envelope, or cannot be read in full, fails without a resend — see
-   * `parseReply` — and so does ntfy's 500 to a publish it stores as a file —
-   * see `fileStoreFailure`. So does a request that got no answer at all, unless
-   * the connection was refused, the host did not resolve, or the TLS handshake
-   * rejected the certificate — see `unanswered`; a 429 or another 5xx is still
-   * retried, since ntfy answered it.
+   * `parseReply`. So does a request that got no answer at all, unless the
+   * connection was refused, the host did not resolve, or the TLS handshake
+   * rejected the certificate — see `unanswered` — and a 5xx that can follow a
+   * delivery — see `mayFollowDelivery`: as `invalid_attachment` when it is
+   * ntfy's 500 to a publish it stores as a file (see `storesBodyAsFile`), as
+   * `upstream_malformed` otherwise. A 503, a 429, a 408, and a 425 are retried.
    */
   async publish(
     body: NtfyPublishRequest,
@@ -531,9 +554,13 @@ export class NtfyService {
                 operation: 'publish',
                 topic: body.topic,
               });
-              throw storesBodyAsFile(body) && isNtfyInternalError(err)
-                ? fileStoreFailure(err)
-                : err;
+              if (!mayFollowDelivery(response.status)) throw err;
+              throw finalAnswer(
+                err,
+                storesBodyAsFile(body) && isNtfyInternalError(err)
+                  ? 'invalid_attachment'
+                  : 'upstream_malformed',
+              );
             }
             return await parseReply<NtfyPublishResponse>(response, 'publish');
           },
@@ -824,11 +851,14 @@ function untilCancelled<T>(work: Promise<T>, signal: AbortSignal | undefined): P
  * still answering would escape the handlers' exhaustion check. Mark it
  * exhausted the way running out of attempts does. A first attempt that failed
  * fast on a long `Retry-After` stays as it was — nothing was retried, so
- * nothing claims it was; `isUpstreamUnreachable` reads its `retryAfter`.
+ * nothing claims it was; `isUpstreamUnreachable` reads its `retryAfter`. So
+ * does an answer marked `retryable: false` (a 502 to a publish, a 501): it
+ * ended the ladder itself, whatever wait it named.
  */
 function retryAfterCutShort(err: unknown, attempts: number): unknown {
   if (!(err instanceof McpError) || attempts < 2) return err;
   if (err.data?.retryAfter === undefined || err.data.retryAttempts !== undefined) return err;
+  if (err.data.retryable === false) return err;
   return new McpError(
     err.code,
     `${err.message} (failed after ${attempts} attempts)`,
@@ -839,10 +869,12 @@ function retryAfterCutShort(err: unknown, attempts: number): unknown {
 
 /**
  * When the deadline ends the ladder because the next backoff would outlast
- * it, the last attempt already got ntfy's answer — a 429, a 5xx, a damaged
- * poll body or reply. The same holds when the deadline fires while a publish
- * or clear/delete `200` is still being read: `parseReply` has already turned
- * that read into the `upstream_malformed` answer. And when it fires before a
+ * it, or expires during that backoff, the last attempt already got ntfy's
+ * answer — a 429, a 5xx, a damaged poll body or reply. The same holds when the
+ * deadline fires while an answer is still being read: `parseReply` has already
+ * turned a publish or clear/delete `200` into the `upstream_malformed` answer,
+ * and a non-2xx keeps the status it came with, its body lost, so a publish's
+ * 5xx is already labelled (see `mayFollowDelivery`). And when it fires before a
  * publish got any answer, `unanswered` has turned that attempt into the same
  * `upstream_malformed`, since the publish may already be out. Report the
  * answer, marked exhausted the way running out of attempts marks it, so it

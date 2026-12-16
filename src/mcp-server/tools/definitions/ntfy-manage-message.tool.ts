@@ -8,7 +8,7 @@
  * consent record that request stored for this exact server, topic, message,
  * and operation. A clear or delete reports the rate limits ntfy's reply carried
  * as the `quota` enrichment. The prompt names the ntfy server as the resolved
- * base URL, whole, through `promptTarget()`; it and `format()` render every
+ * base URL, whole, through `promptUrl()`; it and `format()` render every
  * topic, sequence ID, and event ID through `literal()`, so each reads as
  * literal text. Failure messages quote a `sequence_id` in double quotes as
  * plain text, since the framework escapes Markdown in them, and never name the
@@ -21,7 +21,7 @@ import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors
 
 import { getServerConfig } from '@/config/server-config.js';
 import { confirmAction } from '@/mcp-server/tools/utils/confirm-action.js';
-import { literal, promptTarget } from '@/mcp-server/tools/utils/markdown-literal.js';
+import { literal, promptUrl } from '@/mcp-server/tools/utils/markdown-literal.js';
 import { quotaEnrichment, renderQuota } from '@/mcp-server/tools/utils/quota-enrichment.js';
 import {
   BASE_URL_HINT,
@@ -176,7 +176,7 @@ export const ntfyManageMessage = tool('ntfy_manage_message', {
       operation: `ntfy_manage_message:${input.operation}`,
       target: `${base}/${topic}/${input.sequence_id}`,
       request: { base, topic, sequence_id: input.sequence_id, operation: input.operation },
-      message: `${input.operation === 'clear' ? 'Clear' : 'Delete'} ntfy notification ${literal(input.sequence_id)} on topic ${literal(topic)} at ${promptTarget(base)}? Subscribers receive a message_${input.operation} event.`,
+      message: `${input.operation === 'clear' ? 'Clear' : 'Delete'} ntfy notification ${literal(input.sequence_id)} on topic ${literal(topic)} at ${promptUrl(base)}? Subscribers receive a message_${input.operation} event.`,
     });
     if (consent === 'declined') {
       throw ctx.fail(

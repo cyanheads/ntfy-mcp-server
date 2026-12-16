@@ -1305,6 +1305,25 @@ describe('ntfyManageMessage consent gate', () => {
       );
     });
 
+    it.each([
+      [
+        'delete',
+        'Delete ntfy notification `seq1` on topic `alerts` at `https://ntf\u0443.sh` (host `xn--ntf-ffd.sh`)? Subscribers receive a message_delete event.',
+      ],
+      [
+        'clear',
+        'Clear ntfy notification `seq1` on topic `alerts` at `https://ntf\u0443.sh` (host `xn--ntf-ffd.sh`)? Subscribers receive a message_clear event.',
+      ],
+    ])(
+      'names the ASCII host of a server written with a look-alike letter in a %s prompt (#70)',
+      async (operation, expected) => {
+        fakeUpstream();
+        expect(
+          await promptFor({ sequence_id: 'seq1', operation, base_url: 'https://ntf\u0443.sh' }),
+        ).toBe(expected);
+      },
+    );
+
     it('tells apart registered servers that differ only by port, the first one the default', async () => {
       delete process.env.NTFY_BASE_URL;
       process.env.NTFY_SERVERS = JSON.stringify([
