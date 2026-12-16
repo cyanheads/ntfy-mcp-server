@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [2.4.4](changelog/2.4.x/2.4.4.md) — 2026-12-16 · 🛡️ Security
 
-A publish is resent only on a 503, so another 5xx no longer delivers it up to four times. Consent prompts show a host's ASCII form and leave blank fields out, and a publish holding a value ntfy would decode into other text is refused before the prompt. Adds opt-in usage reports.
+A publish answered with a 5xx is resent only on a 503, so a 500, 502, or 504 after delivery no longer leaves up to four copies. Consent prompts show a host's ASCII form and leave blank fields out, and a publish holding a value ntfy would decode into other text is refused before the prompt. Adds opt-in usage reports.
 
 ## [2.4.3](changelog/2.4.x/2.4.3.md) — 2026-11-27 · 🛡️ Security
 
