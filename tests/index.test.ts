@@ -5,12 +5,12 @@
  * `ntfy_search_emoji_tags` in `disabledTool()` and drops the pointer sentence
  * from `instructions`, an invalid value reads as off at load and fails `setup()`
  * naming the variable, an invalid `NTFY_BASE_URL` is left for `setup()` (and so
- * the startup banner), and
- * after `setup()` no log record written for a call carries a topic name.
+ * the startup banner), the usage-report receiver is the one the README names,
+ * and after `setup()` no log record written for a call carries a topic name.
  * @module tests/index
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -97,6 +97,14 @@ describe('src/index.ts', () => {
     ]);
     for (const def of tools.values()) expect(isDisabled(def)).toBe(false);
     expect(options.instructions).toBe(INSTRUCTIONS_ENABLED);
+  });
+
+  it('sends usage reports only to the receiver the README names', async () => {
+    const { usageReporting } = await boot();
+    const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+
+    expect(usageReporting).toEqual({ endpoint: 'https://telemetry.cyanheads.com/v1/reports' });
+    expect(readme).toContain(`sends a summary to \`${usageReporting?.endpoint}\``);
   });
 
   it.each(['', '   ', 'true'])('treats %j exactly like an unset flag', async (value) => {
