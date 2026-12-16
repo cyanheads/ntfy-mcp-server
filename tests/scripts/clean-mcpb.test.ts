@@ -11,16 +11,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { AGENT_DOC_ENTRY, filterAgentDocEntries } from '../../scripts/clean-mcpb.js';
-
-/**
- * `lint-packaging.ts` ends with a fallback import that resolves only inside the
- * framework's own repository (cyanheads/mcp-ts-core#797). Loading it by URL at
- * run time keeps it out of this project's typecheck program.
- */
-const lintPackaging: {
-  AGENT_DOC_ENTRY: RegExp;
-  checkBundleEntries(entries: string[], bundleLabel: string): string[];
-} = await import(new URL('../../scripts/lint-packaging.ts', import.meta.url).href);
+import * as lintPackaging from '../../scripts/lint-packaging.js';
 
 const RUNTIME_ENTRIES = [
   'node_modules/@modelcontextprotocol/server/dist/ext/skills/index.mjs',
