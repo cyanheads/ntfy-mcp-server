@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [2.4.4](changelog/2.4.x/2.4.4.md) — 2026-12-16 · 🛡️ Security
+
+A publish is resent only on a 503, so another 5xx no longer delivers it up to four times. Consent prompts show a host's ASCII form and leave blank fields out, and a publish holding a value ntfy would decode into other text is refused before the prompt. Adds opt-in usage reports.
+
 ## [2.4.3](changelog/2.4.x/2.4.3.md) — 2026-11-27 · 🛡️ Security
 
 A base URL is held to one rule at startup and on every call: absolute http(s), no credentials, no query or fragment. A publish is resent only when the request provably never left, and consent prompts name the ntfy server and a delayed publish's schedule.

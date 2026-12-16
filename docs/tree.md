@@ -1,6 +1,6 @@
 # ntfy-mcp-server - Directory Structure
 
-Generated on: 2026-11-18 06:17:20
+Generated on: 2026-12-16 08:07:19
 
 ```text
 ntfy-mcp-server/
@@ -169,8 +169,10 @@ ntfy-mcp-server/
 │   │       │   └── ntfy-search-emoji-tags.tool.ts
 │   │       └── utils/
 │   │           ├── confirm-action.ts
+│   │           ├── encoded-word.ts
 │   │           ├── limit-clamp.ts
 │   │           ├── markdown-literal.ts
+│   │           ├── present.ts
 │   │           └── quota-enrichment.ts
 │   ├── services/
 │   │   ├── emoji-tags/
@@ -205,6 +207,7 @@ ntfy-mcp-server/
 │   │   ├── utils/
 │   │   │   ├── limit-clamp.test.ts
 │   │   │   ├── markdown-literal.test.ts
+│   │   │   ├── present.test.ts
 │   │   │   └── quota-enrichment.test.ts
 │   │   ├── ntfy-fetch-messages.tool.test.ts
 │   │   ├── ntfy-manage-message.tool.test.ts
@@ -233,6 +236,7 @@ ntfy-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
