@@ -61,7 +61,7 @@
         },
         {
           "name": "NTFY_MAX_RETRIES",
-          "description": "Max retry attempts for transient upstream failures (5xx, network, 429). A publish retries only a refused connection, an unresolved host, or a rejected TLS certificate among network failures.",
+          "description": "Max retry attempts for transient upstream failures (5xx, network, 429). A publish, which may already be delivered, retries only an HTTP 408, 425, 429, or 503, a refused connection, an unresolved host, or a rejected TLS certificate.",
           "format": "string",
           "isRequired": false,
           "default": "3"
@@ -104,6 +104,13 @@
         {
           "name": "OTEL_ENABLED",
           "description": "Enable OpenTelemetry instrumentation (spans, metrics, completion logs).",
+          "format": "string",
+          "isRequired": false,
+          "default": "false"
+        },
+        {
+          "name": "MCP_USAGE_REPORTING",
+          "description": "Off unless set to 'true'. Opts in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author; never includes argument values, results, or error messages. Respects DO_NOT_TRACK.",
           "format": "string",
           "isRequired": false,
           "default": "false"
@@ -172,7 +179,7 @@
         },
         {
           "name": "NTFY_MAX_RETRIES",
-          "description": "Max retry attempts for transient upstream failures (5xx, network, 429). A publish retries only a refused connection, an unresolved host, or a rejected TLS certificate among network failures.",
+          "description": "Max retry attempts for transient upstream failures (5xx, network, 429). A publish, which may already be delivered, retries only an HTTP 408, 425, 429, or 503, a refused connection, an unresolved host, or a rejected TLS certificate.",
           "format": "string",
           "isRequired": false,
           "default": "3"
@@ -257,6 +264,13 @@
         {
           "name": "OTEL_ENABLED",
           "description": "Enable OpenTelemetry instrumentation (spans, metrics, completion logs).",
+          "format": "string",
+          "isRequired": false,
+          "default": "false"
+        },
+        {
+          "name": "MCP_USAGE_REPORTING",
+          "description": "Off unless set to 'true'. Opts in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author; never includes argument values, results, or error messages. Respects DO_NOT_TRACK.",
           "format": "string",
           "isRequired": false,
           "default": "false"
