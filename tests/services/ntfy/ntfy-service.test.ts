@@ -2664,10 +2664,11 @@ describe('NtfyService a publish ntfy stores as a file (#46)', () => {
 /**
  * Which answers to a publish are sent again (#71). A 5xx can follow the
  * delivery: ntfy's own 500 `50001` when its cache write fails after dispatch, a
- * gateway's 502 or 504 when it loses ntfy's answer. So a publish is resent on a
- * 503 alone, which says the request was not handled; any other 5xx is final, read
- * from the status and never from ntfy's envelope. A clear, a delete, and a poll
- * are resent on every 5xx but a 501.
+ * gateway's 502 or 504 when it loses ntfy's answer. So the only 5xx a publish is
+ * resent on is a 503, which says the request was not handled; any other is final,
+ * read from the status and never from ntfy's envelope. A 408, a 425, and a 429
+ * keep their retries. A clear, a delete, and a poll are resent on every 5xx but a
+ * 501.
  */
 describe('NtfyService a publish answered with a 5xx (#71)', () => {
   beforeEach(() => {
@@ -3400,7 +3401,7 @@ describe('NtfyService retry exhaustion', () => {
     const { calls } = captureFetch(
       () => new Response('bad gateway', { status: 502, headers: { 'content-type': 'text/plain' } }),
     );
-    // A poll: a publish is resent only on a 503 (see #71 above).
+    // A poll: a publish is not resent on a 502 (see #71 above).
     const err = (await svc.fetch({ topic: 'alerts' }).catch((e: unknown) => e)) as Error;
     expect(calls).toHaveLength(3);
     expect(getErrorCode(err)).toBe(JsonRpcErrorCode.ServiceUnavailable);
